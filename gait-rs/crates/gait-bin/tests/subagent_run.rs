@@ -41,7 +41,7 @@ pub(super) struct FakeModel {
     release: mpsc::Sender<()>,
 }
 impl FakeModel {
-    fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
+    pub(super) fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(Vec::new()));

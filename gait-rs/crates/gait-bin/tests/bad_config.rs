@@ -1,0 +1,300 @@
+#![cfg(target_os = "linux")]
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use identity_keyfile::testkit::TempIdentityDir;
+use serial_test::serial;
+
+use super::subagent_run::{FakeModel, Reply, Role};
+
+struct Output {
+    code: i32,
+    text: String,
+}
+
+struct Fixture {
+    tmp: tempfile::TempDir,
+    home: PathBuf,
+    code: PathBuf,
+    gd: PathBuf,
+    model: FakeModel,
+    identity: TempIdentityDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let gd = tmp.path().join("gd");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&gd).unwrap();
+        let code = gd.join("codebase");
+        fs::create_dir_all(&code).unwrap();
+        run_simple(Command::new("git").args(["init", "-q"]).current_dir(&code));
+        run_simple(
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init",
+                ])
+                .current_dir(&code),
+        );
+
+        let model = FakeModel::start(HashMap::from([((Role::Parent, 0), Reply::Text("done"))]));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let identity = TempIdentityDir::new(now, 3_600);
+        let f = Self {
+            tmp,
+            home,
+            code,
+            gd,
+            model,
+            identity,
+        };
+        f.command(["--gait-dir", f.gd.to_str().unwrap(), "init"]);
+        f.command([
+            "--gait-dir",
+            f.gd.to_str().unwrap(),
+            "inference",
+            "add",
+            "--id",
+            "fake",
+            "--model",
+            "ollama/fake",
+            "--compaction-threshold-tokens",
+            "100000",
+        ]);
+        fs::create_dir_all(f.gd.join("workflows")).unwrap();
+        fs::write(f.gd.join("workflows/cfg.js"),
+            "await gait.wf.config({ name: \"cfg\" });\nawait gait.wf.turn({ id: \"t\", prompt: \"PARENT-PROMPT\", model: \"fake\" });\n").unwrap();
+        f
+    }
+
+    fn command<const N: usize>(&self, args: [&str; N]) -> Output {
+        let out = self.tmp.path().join("child-out");
+        let err = self.tmp.path().join("child-err");
+        let mut c = Command::new(env!("CARGO_BIN_EXE_gait"));
+        c.args(args)
+            .current_dir(&self.code)
+            .env("HOME", &self.home)
+            .env(
+                "OLLAMA_BASE_URL",
+                format!("http://127.0.0.1:{}/v1", self.model.port),
+            )
+            .env("GAIT_IDENTITY_DIR", self.identity.path())
+            .env_remove("GAIT_DIR")
+            .env_remove("GAIT_HOME")
+            .env_remove("GAIT_BRAIN_EXE")
+            .env_remove("GAIT_PROCESS_EXE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(&out).unwrap()))
+            .stderr(Stdio::from(File::create(&err).unwrap()))
+            .process_group(0);
+        let mut child = c.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if Instant::now() >= deadline {
+                kill_and_wait(&mut child);
+                panic!(
+                    "child exceeded deadline; output:\n{}",
+                    read_output(&out, &err)
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let text = read_output(&out, &err);
+        Output {
+            code: status.code().unwrap_or(-1),
+            text,
+        }
+    }
+}
+
+fn run_simple(c: &mut Command) {
+    c.process_group(0);
+    let mut child = c.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return;
+        }
+        if Instant::now() >= deadline {
+            kill_and_wait(&mut child);
+            panic!("setup child exceeded deadline");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn kill_and_wait(child: &mut Child) {
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+}
+
+fn read_output(out: &Path, err: &Path) -> String {
+    format!(
+        "{}\n{}",
+        fs::read_to_string(out).unwrap_or_default(),
+        fs::read_to_string(err).unwrap_or_default()
+    )
+}
+
+fn logs(gd: &Path) -> String {
+    let mut result = String::new();
+    let mut stack = vec![gd.join("workflow-runs")];
+    while let Some(path) = stack.pop() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if let Ok(s) = fs::read_to_string(p) {
+                result.push_str(&s);
+                result.push('\n');
+            }
+        }
+    }
+    result
+}
+
+fn assert_refused(f: &Fixture, output: &Output) {
+    let evidence = format!("{}\n{}", output.text, logs(&f.gd));
+    assert_ne!(output.code, 0, "output:\n{evidence}");
+    assert!(
+        evidence.contains("gait.config.invalid"),
+        "output:\n{evidence}"
+    );
+    assert!(evidence.contains("gait.jsonc"), "output:\n{evidence}");
+    assert_eq!(
+        f.model.requests.lock().unwrap().len(),
+        0,
+        "output:\n{evidence}"
+    );
+}
+
+fn workflow(f: &Fixture) -> Output {
+    f.command([
+        "--gait-dir",
+        f.gd.to_str().unwrap(),
+        "workflow",
+        "run",
+        "cfg",
+    ])
+}
+
+#[test]
+#[serial]
+fn a_workflow_turn_with_a_typo_in_gait_jsonc_is_refused_then_works_once_repaired() {
+    let f = Fixture::new();
+    fs::write(f.gd.join("gait.jsonc"), r#"{ "deny": ["shell:*"], }"#).unwrap();
+    assert_refused(&f, &workflow(&f));
+    fs::write(f.gd.join("gait.jsonc"), "{}").unwrap();
+    let output = workflow(&f);
+    assert_eq!(output.code, 0, "output:\n{}", output.text);
+    assert_eq!(
+        f.model.requests.lock().unwrap().len(),
+        1,
+        "output:\n{}",
+        output.text
+    );
+}
+
+#[test]
+#[serial]
+fn a_workflow_turn_with_a_non_utf8_gait_jsonc_is_refused_then_works_once_repaired() {
+    let f = Fixture::new();
+    fs::write(f.gd.join("gait.jsonc"), [0xff, 0xfe, 0x00]).unwrap();
+    assert_refused(&f, &workflow(&f));
+    fs::write(f.gd.join("gait.jsonc"), "{}").unwrap();
+    let output = workflow(&f);
+    assert_eq!(output.code, 0, "output:\n{}", output.text);
+    assert_eq!(
+        f.model.requests.lock().unwrap().len(),
+        1,
+        "output:\n{}",
+        output.text
+    );
+}
+
+#[test]
+#[serial]
+fn a_missing_gait_jsonc_still_runs_a_workflow_turn_and_a_run_on_defaults() {
+    let f = Fixture::new();
+    let _ = fs::remove_file(f.gd.join("gait.jsonc"));
+    let output = workflow(&f);
+    assert_eq!(output.code, 0, "output:\n{}", output.text);
+    assert_eq!(
+        f.model.requests.lock().unwrap().len(),
+        1,
+        "output:\n{}",
+        output.text
+    );
+    let output = f.command([
+        "--gait-dir",
+        f.gd.to_str().unwrap(),
+        "--auto-approve",
+        "--inference",
+        "fake",
+        "PARENT-PROMPT",
+    ]);
+    assert_eq!(output.code, 0, "output:\n{}", output.text);
+    assert_eq!(
+        f.model.requests.lock().unwrap().len(),
+        2,
+        "output:\n{}",
+        output.text
+    );
+}
+
+#[test]
+#[serial]
+fn a_run_with_a_broken_gait_jsonc_is_refused_with_the_config_code() {
+    let f = Fixture::new();
+    fs::write(f.gd.join("gait.jsonc"), r#"{ "deny": ["shell:*"], }"#).unwrap();
+    assert_refused(
+        &f,
+        &f.command([
+            "--gait-dir",
+            f.gd.to_str().unwrap(),
+            "--auto-approve",
+            "--inference",
+            "fake",
+            "PARENT-PROMPT",
+        ]),
+    );
+    fs::write(f.gd.join("gait.jsonc"), "{}").unwrap();
+    let output = f.command([
+        "--gait-dir",
+        f.gd.to_str().unwrap(),
+        "--auto-approve",
+        "--inference",
+        "fake",
+        "PARENT-PROMPT",
+    ]);
+    assert_eq!(output.code, 0, "output:\n{}", output.text);
+    assert_eq!(
+        f.model.requests.lock().unwrap().len(),
+        1,
+        "output:\n{}",
+        output.text
+    );
+}
