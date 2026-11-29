@@ -9,6 +9,16 @@ use crate::proto::gait::sandbox::v1::{ArchiveOutput, Feedback};
 
 use super::{error_feedback, feedback_result};
 
+fn error_with_process(
+    message: &str,
+    caller: crate::types::OutputPresentation,
+    process: Option<crate::proto::gait::sandbox::v1::ProcessRecordProto>,
+) -> Feedback {
+    let mut feedback = error_feedback(message, caller);
+    feedback.process = process;
+    feedback
+}
+
 /// Finalize a successful tool result while preserving all Feedback sidebands.
 /// `capture` is supplied for a hand invocation; `None` allocates a
 /// fresh session-scoped full output for an in-process result. `presentation`
@@ -44,13 +54,11 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     feedback.result = feedback_result(model_value).result;
                     feedback
                 }
-                Err(error) => {
-                    let process = feedback.process.clone();
-                    let mut error =
-                        error_feedback(&format!("failed to archive tool output: {error}"), caller);
-                    error.process = process;
-                    error
-                }
+                Err(error) => error_with_process(
+                    &format!("failed to archive tool output: {error}"),
+                    caller,
+                    feedback.process.clone(),
+                ),
             }
         }
         crate::types::OutputPresentation::CodemodeFull => {
@@ -64,22 +72,20 @@ pub(in crate::turn::spine) fn finalize_feedback(
                         Ok(path) => match crate::tools::OutputCapture::create(path) {
                             Ok(capture) => capture,
                             Err(error) => {
-                                let process = feedback.process.clone();
-                                let mut result = error_feedback(
+                                let result = error_with_process(
                                     &format!("failed to prepare tool output: {error}"),
                                     caller,
+                                    feedback.process.clone(),
                                 );
-                                result.process = process;
                                 return result;
                             }
                         },
                         Err(error) => {
-                            let process = feedback.process.clone();
-                            let mut result = error_feedback(
+                            let result = error_with_process(
                                 &format!("failed to prepare tool output: {error}"),
                                 caller,
+                                feedback.process.clone(),
                             );
-                            result.process = process;
                             return result;
                         }
                     }
@@ -101,10 +107,7 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     feedback
                 }
                 Err(error) => {
-                    let process = feedback.process.clone();
-                    let mut result = error_feedback(&error.to_string(), caller);
-                    result.process = process;
-                    result
+                    error_with_process(&error.to_string(), caller, feedback.process.clone())
                 }
             }
         }

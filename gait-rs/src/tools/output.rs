@@ -39,9 +39,22 @@ impl OutputCapture {
     }
     fn finish(&self, original: &serde_json::Value) -> std::io::Result<(std::fs::File, FullOutput)> {
         let (mut opened, metadata) = open_output(&self.path)?;
-        let mut probe = vec![0; self.marker.len() + 1];
-        let n = opened.read(&mut probe)?;
-        if &probe[..n] == self.marker.as_bytes() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.file.metadata()?;
+            if metadata.dev() != held.dev() || metadata.ino() != held.ino() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "tool output file was replaced during the call",
+                ));
+            }
+        }
+        let mut probe = Vec::new();
+        std::io::Read::by_ref(&mut opened)
+            .take(self.marker.len() as u64 + 1)
+            .read_to_end(&mut probe)?;
+        if probe == self.marker.as_bytes() {
             let text = match original {
                 serde_json::Value::String(s) => s.clone(),
                 value => canonical_json(value).to_string(),
@@ -72,23 +85,42 @@ impl OutputCapture {
 
 impl Drop for OutputCapture {
     fn drop(&mut self) {
-        let mut clone = match self.file.try_clone() {
-            Ok(f) => f,
-            Err(_) => return,
-        };
-        let mut bytes = vec![0; self.marker.len() + 1];
-        if clone.rewind().is_ok()
-            && clone.read(&mut bytes).ok() == Some(self.marker.len())
-            && bytes[..self.marker.len()] == *self.marker.as_bytes()
+        let mut bytes = Vec::new();
+        if self.file.rewind().is_ok()
+            && std::io::Read::by_ref(&mut self.file)
+                .take(self.marker.len() as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+            && bytes == self.marker.as_bytes()
         {
             let _ = self.file.set_len(0);
         }
     }
 }
 
+/// The one function through which the spine opens a tool output file for reading.
 fn open_output(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    let file = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool output is not a regular file",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    let file = options.open(path)?;
     let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "tool output is not a regular file",
+        ));
+    }
     Ok((file, metadata))
 }
 
@@ -198,7 +230,8 @@ pub(crate) fn full_output_from_text(
     session_id: &str,
 ) -> Option<FullOutput> {
     let full_output = full_output_ref_from_text(text, gait_dir, session_id)?;
-    if std::fs::metadata(&full_output.path).ok()?.len() != full_output.bytes {
+    let (_file, metadata) = open_output(&full_output.path).ok()?;
+    if metadata.len() != full_output.bytes {
         return None;
     }
     Some(full_output)
@@ -239,7 +272,7 @@ fn read_full_output_preview(
     if full_output.bytes as usize <= budget {
         file.rewind()?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        file.take(full_output.bytes).read_to_end(&mut bytes)?;
         return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
 
@@ -262,7 +295,9 @@ fn read_full_output_preview(
     file.rewind()?;
     let mut head = vec![0; head_budget];
     file.read_exact(&mut head)?;
-    file.seek(std::io::SeekFrom::End(-(tail_budget as i64)))?;
+    file.seek(std::io::SeekFrom::Start(
+        full_output.bytes - tail_budget as u64,
+    ))?;
     let mut tail = vec![0; tail_budget];
     file.read_exact(&mut tail)?;
     let mut preview = format!(
@@ -407,13 +442,19 @@ pub(crate) fn archive_and_prepare_full_value(
     max_bytes: usize,
 ) -> anyhow::Result<serde_json::Value> {
     let (mut file, full_output) = capture.finish(&original)?;
-    let real_bytes = full_output.bytes as usize;
-    if real_bytes > max_bytes {
+    let real_bytes = full_output.bytes;
+    if real_bytes > max_bytes as u64 {
         anyhow::bail!("archived output ({real_bytes} bytes) exceeds the Code Mode output limit ({max_bytes} bytes)");
     }
     file.rewind()?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        anyhow::bail!(
+            "archived output ({} bytes) exceeds the Code Mode output limit ({max_bytes} bytes)",
+            bytes.len()
+        );
+    }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
 }
@@ -484,7 +525,8 @@ mod tests {
             "a": true
         });
 
-        archive_text(path.clone(), &canonical_json(&value).to_string()).unwrap();
+        let capture = OutputCapture::create(path.clone()).unwrap();
+        archive_and_prepare_model_value(value, capture).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -510,6 +552,97 @@ mod tests {
         assert!(model.contains("bytes omitted"));
         assert!(model.contains(&full_output.path.display().to_string()));
         assert!(model.len() <= MODEL_TOOL_OUTPUT_MAX_BYTES);
+    }
+
+    #[test]
+    fn a_growing_file_is_read_only_to_the_recorded_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growing.txt");
+
+        let small_prefix = "recorded prefix for the small case";
+        let small_recorded = small_prefix.len() as u64;
+        let small_after = " AFTER-RECORDED-SIZE";
+        std::fs::write(&path, format!("{small_prefix}{small_after}")).unwrap();
+        let small = FullOutput {
+            path: path.clone(),
+            bytes: small_recorded,
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let small_model = model_text_for_full_output(&mut file, &small).unwrap();
+        assert_eq!(
+            small_model,
+            format!("{small_prefix}\n\n{}", full_output_marker(&small))
+        );
+        assert!(!small_model.contains("AFTER-RECORDED-SIZE"));
+
+        let recorded_size = (MODEL_TOOL_OUTPUT_MAX_BYTES * 3) as u64;
+        let end = "END-OF-RECORDED";
+        let head = "head\n";
+        let filler_len = recorded_size as usize - head.len() - end.len();
+        let recorded = format!("{head}{}{end}", "x".repeat(filler_len));
+        assert_eq!(recorded.len(), recorded_size as usize);
+        std::fs::write(&path, format!("{recorded} AFTER-RECORDED-SIZE")).unwrap();
+        let large = FullOutput {
+            path: path.clone(),
+            bytes: recorded_size,
+        };
+        let mut file = std::fs::File::open(&path).unwrap();
+        let large_model = model_text_for_full_output(&mut file, &large).unwrap();
+        assert!(large_model.contains("END-OF-RECORDED"));
+        assert!(!large_model.contains("AFTER-RECORDED-SIZE"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_reference_is_not_recovered() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::session::live::outputs_dir(dir.path(), "s-test");
+        std::fs::create_dir_all(&root).unwrap();
+        let regular_path = root.join("regular.txt");
+        let regular_text = "regular output";
+        std::fs::write(&regular_path, regular_text).unwrap();
+        let regular = FullOutput {
+            path: regular_path.clone(),
+            bytes: regular_text.len() as u64,
+        };
+        let marker = full_output_marker(&regular);
+        assert_eq!(
+            full_output_from_text(&marker, dir.path(), "s-test"),
+            Some(regular)
+        );
+
+        let symlink_path = root.join("symlink.txt");
+        std::os::unix::fs::symlink(&regular_path, &symlink_path).unwrap();
+        let symlink_reference = FullOutput {
+            path: symlink_path,
+            bytes: regular_text.len() as u64,
+        };
+        assert!(full_output_from_text(
+            &full_output_marker(&symlink_reference),
+            dir.path(),
+            "s-test"
+        )
+        .is_none());
+
+        let fifo_path = root.join("fifo");
+        let fifo_c = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_reference = FullOutput {
+            path: fifo_path,
+            bytes: 0,
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let recovered =
+                full_output_from_text(&full_output_marker(&fifo_reference), dir.path(), "s-test");
+            tx.send(recovered.is_none()).unwrap();
+        });
+        assert!(rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("recovering a FIFO reference blocked"));
     }
 
     #[test]
@@ -678,7 +811,10 @@ mod tests {
                         .map_err(anyhow::Error::from)
                 };
                 assert!(result.is_err());
-                assert!(result.unwrap_err().to_string().contains("already") || true);
+                let error = result.unwrap_err().to_string();
+                assert!(!error.contains("FOREIGN-CONTENT"));
+                assert!(!error.contains("returned"));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "FOREIGN-CONTENT");
             }
         }
 
