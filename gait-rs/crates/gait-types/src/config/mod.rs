@@ -540,7 +540,7 @@ pub fn strip_jsonc_comments(input: &str) -> String {
         .join("\n")
 }
 
-/// How `load_config_with` reacts to a *present-but-invalid* `gait.jsonc`.
+/// How `load_config_with` reacts to a *present-but-invalid or unreadable* `gait.jsonc`.
 ///
 /// A missing file is not an error in either policy (the library must not
 /// require the config to exist). The split exists because silently defaulting
@@ -571,10 +571,25 @@ fn invalid(message: impl Into<String>) -> anyhow::Error {
 
 pub fn load_config_with(gait_dir: &Path, policy: ConfigLoadPolicy) -> anyhow::Result<GaitConfig> {
     let path = gait_dir.join("gait.jsonc");
-    if !path.exists() {
-        return Ok(GaitConfig::default());
-    }
-    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(read_error) => {
+            let nothing_there = matches!(
+                std::fs::symlink_metadata(&path),
+                Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound
+            );
+            if read_error.kind() == std::io::ErrorKind::NotFound && nothing_there {
+                return Ok(GaitConfig::default());
+            }
+            return match policy {
+                ConfigLoadPolicy::Strict => Err(invalid(format!(
+                    "gait.jsonc cannot be read at {}: {read_error}",
+                    path.display()
+                ))),
+                ConfigLoadPolicy::Lenient => Ok(GaitConfig::default()),
+            };
+        }
+    };
     let stripped = strip_jsonc_comments(&raw);
     match serde_json::from_str::<GaitConfig>(&stripped) {
         Ok(config) => match policy {
@@ -764,6 +779,68 @@ pub fn append_sandbox_network_host(gait_dir: &Path, host: &str) -> anyhow::Resul
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod strict_load_io_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn assert_refused_and_lenient_default(dir: &std::path::Path) {
+        let path = dir.join("gait.jsonc");
+        let err = load_config_with(dir, ConfigLoadPolicy::Strict)
+            .expect_err("Strict must refuse an unreadable gait.jsonc");
+        let facts = coded_error::facts_anyhow(&err);
+        assert_eq!(facts.code, "gait.config.invalid");
+        let message = format!("{err}");
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+        assert!(message.contains("cannot be read"), "{message}");
+        let lenient = load_config_with(dir, ConfigLoadPolicy::Lenient)
+            .expect("Lenient must default on an unreadable gait.jsonc");
+        assert_eq!(lenient.inference, GaitConfig::default().inference);
+        assert_eq!(lenient.deny, GaitConfig::default().deny);
+    }
+
+    #[test]
+    fn strict_load_refuses_non_utf8() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("gait.jsonc"), [0xff, 0xfe]).unwrap();
+        assert_refused_and_lenient_default(dir.path());
+    }
+
+    #[test]
+    fn strict_load_refuses_a_directory() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("gait.jsonc")).unwrap();
+        assert_refused_and_lenient_default(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_load_refuses_a_dangling_symlink() {
+        let dir = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("gait.jsonc"))
+            .unwrap();
+        assert_refused_and_lenient_default(dir.path());
+    }
+
+    #[test]
+    fn strict_load_refuses_when_the_gait_dir_is_a_file() {
+        let parent = TempDir::new().unwrap();
+        let gait_dir = parent.path().join("gait");
+        std::fs::write(&gait_dir, b"not a directory").unwrap();
+        assert_refused_and_lenient_default(&gait_dir);
+    }
+
+    #[test]
+    fn missing_file_is_default_under_both_policies() {
+        let dir = TempDir::new().unwrap();
+        for policy in [ConfigLoadPolicy::Strict, ConfigLoadPolicy::Lenient] {
+            let config = load_config_with(dir.path(), policy).unwrap();
+            assert_eq!(config.inference, GaitConfig::default().inference);
+            assert_eq!(config.deny, GaitConfig::default().deny);
+        }
+    }
+}
 
 #[cfg(test)]
 mod schema_tests {
