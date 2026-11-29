@@ -44,9 +44,10 @@ pub struct ScopeRequest {
 
 /// The motor pathway from a decided tool call to a hand: run the tool and return
 /// `{result, events, denied, whitelist_match_items}`. The inner `result` is the
-/// tool's own outcome, so a failed call keeps its records; the outer error is a
-/// transport or protocol failure. Implementations differ by WHERE the tool runs
-/// (in-process now; sealed subprocess / spine relay later) but share this contract.
+/// tool's own outcome and the outer error is a transport or protocol failure, so a
+/// failed relayed call keeps its records. `InProcessSynapse` still returns a tool
+/// failure as the outer error and drops its buffered events. Implementations differ
+/// by WHERE the tool runs (in-process, or relayed through the spine to a hand).
 /// Returns `Vec<Event>` (not `Vec<event::Body>`) — Event is serde-derivable via
 /// pbjson, so Phase 2a can pipe the events over the wire directly.
 ///
