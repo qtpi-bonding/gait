@@ -749,115 +749,124 @@ impl AuthMethod for ChatGptSignIn {
         if tokens.expires_at_unix_s.saturating_sub(now) >= REFRESH_THRESHOLD_S {
             return Ok(ResolvedCredential::Subscription(stored));
         }
-        let Some(_refresh) = self.refreshes.try_begin() else {
+        let Some(refresh) = self.refreshes.try_begin() else {
             // The process is exiting: free the store lock, send nothing, report nothing.
             drop(guard);
             return std::future::pending().await;
         };
-        let response = self
-            .http
-            .post(&self.endpoints.token)
-            .form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", secret.client_id.as_deref().unwrap_or_default()),
-                ("refresh_token", tokens.refresh_token.as_str()),
-                ("resource", RESOURCE),
-            ])
-            .send()
-            .await
-            .map_err(|_| AuthError::Retryable("token service unavailable".into()))?;
-        let (status, body) = response_body(response).await?;
-        if !(200..300).contains(&status) {
-            let error = classify_oauth_error(status, &body);
-            if matches!(error, AuthError::LoginRequired(_)) {
-                secret.tokens = None;
-                let _ = guard.write(
-                    provider,
-                    &credential(&secret, stored.account_label.clone(), None),
-                );
-            }
-            return Err(error);
-        }
-        let response_value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-        let issued_refresh = response_value
-            .get("refresh_token")
-            .and_then(|value| value.as_str())
-            .map(str::to_owned);
-        let response: RefreshResponse = match serde_json::from_value(response_value) {
-            Ok(response) => response,
-            Err(_) => {
-                if let (Some(client_id), Some(refresh)) =
-                    (secret.client_id.as_deref(), issued_refresh.as_deref())
-                {
-                    revoke(&self.http, &self.endpoints.revoke, client_id, refresh).await;
+        let result = async {
+            let response = self
+                .http
+                .post(&self.endpoints.token)
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", secret.client_id.as_deref().unwrap_or_default()),
+                    ("refresh_token", tokens.refresh_token.as_str()),
+                    ("resource", RESOURCE),
+                ])
+                .send()
+                .await
+                .map_err(|_| AuthError::Retryable("token service unavailable".into()))?;
+            let (status, body) = response_body(response).await?;
+            if !(200..300).contains(&status) {
+                let error = classify_oauth_error(status, &body);
+                if matches!(error, AuthError::LoginRequired(_)) {
+                    secret.tokens = None;
+                    let _ = guard.write(
+                        provider,
+                        &credential(&secret, stored.account_label.clone(), None),
+                    );
                 }
-                secret.tokens = None;
-                let _ = guard.write(
-                    provider,
-                    &credential(&secret, stored.account_label.clone(), None),
-                );
-                return Err(AuthError::LoginRequired(
-                    "refresh response unusable; re-login is required".into(),
-                ));
+                return Err(error);
             }
-        };
-        let id_token = response
-            .id_token
-            .clone()
-            .unwrap_or_else(|| tokens.id_token.clone());
-        if response.id_token.is_some() {
-            if let Err(error) = validate_id_token(
-                &id_token,
-                &IdExpect {
-                    client_id: secret.client_id.as_deref().unwrap_or_default(),
-                    nonce: None,
-                    subject: secret.subject.as_deref(),
-                    now,
-                },
-            ) {
-                if let (Some(client_id), Some(refresh)) = (
-                    secret.client_id.as_deref(),
-                    response.refresh_token.as_deref(),
+            let response_value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let issued_refresh = response_value
+                .get("refresh_token")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
+            let response: RefreshResponse = match serde_json::from_value(response_value) {
+                Ok(response) => response,
+                Err(_) => {
+                    if let (Some(client_id), Some(refresh)) =
+                        (secret.client_id.as_deref(), issued_refresh.as_deref())
+                    {
+                        revoke(&self.http, &self.endpoints.revoke, client_id, refresh).await;
+                    }
+                    secret.tokens = None;
+                    let _ = guard.write(
+                        provider,
+                        &credential(&secret, stored.account_label.clone(), None),
+                    );
+                    return Err(AuthError::LoginRequired(
+                        "refresh response unusable; re-login is required".into(),
+                    ));
+                }
+            };
+            let id_token = response
+                .id_token
+                .clone()
+                .unwrap_or_else(|| tokens.id_token.clone());
+            if response.id_token.is_some() {
+                if let Err(error) = validate_id_token(
+                    &id_token,
+                    &IdExpect {
+                        client_id: secret.client_id.as_deref().unwrap_or_default(),
+                        nonce: None,
+                        subject: secret.subject.as_deref(),
+                        now,
+                    },
                 ) {
-                    revoke(&self.http, &self.endpoints.revoke, client_id, refresh).await;
+                    if let (Some(client_id), Some(refresh)) = (
+                        secret.client_id.as_deref(),
+                        response.refresh_token.as_deref(),
+                    ) {
+                        revoke(&self.http, &self.endpoints.revoke, client_id, refresh).await;
+                    }
+                    secret.tokens = None;
+                    let _ = guard.write(
+                        provider,
+                        &credential(&secret, stored.account_label.clone(), None),
+                    );
+                    return Err(AuthError::LoginRequired(format!(
+                        "refresh response unusable; re-login is required ({error})"
+                    )));
                 }
+            }
+            let expiry = now.saturating_add(response.expires_in.unwrap_or(3600));
+            tokens.access_token = response.access_token;
+            tokens.id_token = id_token;
+            if let Some(refresh) = response.refresh_token {
+                tokens.refresh_token = refresh;
+            }
+            if let Some(scope) = response.scope {
+                tokens.scopes = scope.split_whitespace().map(str::to_owned).collect();
+            }
+            tokens.expires_at_unix_s = expiry;
+            tokens.earliest_refresh_at_unix_s = response.earliest_refresh_at;
+            secret.tokens = Some(tokens);
+            let updated = credential(&secret, stored.account_label.clone(), Some(expiry));
+            if let Err(write_error) = guard.write(provider, &updated) {
+                // The provider may have rotated the refresh token even though our
+                // durable write failed.  Do not leave a spent token available for
+                // a later attempt.
                 secret.tokens = None;
                 let _ = guard.write(
                     provider,
                     &credential(&secret, stored.account_label.clone(), None),
                 );
-                return Err(AuthError::LoginRequired(format!(
-                    "refresh response unusable; re-login is required ({error})"
+                return Err(AuthError::Other(format!(
+                    "could not save refreshed credentials; re-login is required ({write_error})"
                 )));
             }
+            Ok(ResolvedCredential::Subscription(updated))
         }
-        let expiry = now.saturating_add(response.expires_in.unwrap_or(3600));
-        tokens.access_token = response.access_token;
-        tokens.id_token = id_token;
-        if let Some(refresh) = response.refresh_token {
-            tokens.refresh_token = refresh;
+        .await;
+        drop(guard);
+        if refresh.release() {
+            std::future::pending().await
+        } else {
+            result
         }
-        if let Some(scope) = response.scope {
-            tokens.scopes = scope.split_whitespace().map(str::to_owned).collect();
-        }
-        tokens.expires_at_unix_s = expiry;
-        tokens.earliest_refresh_at_unix_s = response.earliest_refresh_at;
-        secret.tokens = Some(tokens);
-        let updated = credential(&secret, stored.account_label.clone(), Some(expiry));
-        if let Err(write_error) = guard.write(provider, &updated) {
-            // The provider may have rotated the refresh token even though our
-            // durable write failed.  Do not leave a spent token available for
-            // a later attempt.
-            secret.tokens = None;
-            let _ = guard.write(
-                provider,
-                &credential(&secret, stored.account_label.clone(), None),
-            );
-            return Err(AuthError::Other(format!(
-                "could not save refreshed credentials; re-login is required ({write_error})"
-            )));
-        }
-        Ok(ResolvedCredential::Subscription(updated))
     }
 
     async fn logout_with(
@@ -1588,6 +1597,107 @@ mod tests {
         let (result, refresh_token) = tokio::join!(refresh, check);
         result.unwrap();
         assert_eq!(refresh_token, "new-refresh");
+    }
+
+    #[tokio::test]
+    async fn a_held_refresh_is_saved_and_never_returns() {
+        let server = StubServer::new().await;
+        server.respond_after(
+            "/token",
+            Duration::from_millis(500),
+            200,
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        );
+        let gate = Arc::new(RefreshGate::default());
+        let auth = ChatGptSignIn::for_tests(test_endpoints(&server), clock(100))
+            .with_refresh_gate(gate.clone());
+        let store = MemoryStore::new();
+        save(&store, live_credential("oaiapp_x", "subject")).await;
+        let context = AuthContext { store: &store };
+        let refresh = auth.ensure_fresh(SIGNIN_PROVIDER_ID, &context);
+        tokio::pin!(refresh);
+        let check = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if server
+                        .requests()
+                        .iter()
+                        .any(|request| request.path == "/token")
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("token request should be sent");
+            assert!(gate.close_and_hold());
+            tokio::time::timeout(Duration::from_secs(2), gate.held_drained())
+                .await
+                .expect("held refresh should drain");
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                persisted_secret(&store).await.tokens.unwrap().refresh_token,
+                "new-refresh"
+            );
+            tokio::time::timeout(Duration::from_secs(1), store.lock())
+                .await
+                .expect("store lock should be released")
+                .unwrap();
+        };
+        tokio::select! {
+            biased;
+            _ = &mut refresh => panic!("ensure_fresh must stay pending"),
+            _ = check => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_refresh_that_fails_never_returns() {
+        let server = StubServer::new().await;
+        server.respond_after("/token", Duration::from_millis(500), 500, "temporary");
+        let gate = Arc::new(RefreshGate::default());
+        let auth = ChatGptSignIn::for_tests(test_endpoints(&server), clock(100))
+            .with_refresh_gate(gate.clone());
+        let store = MemoryStore::new();
+        save(&store, live_credential("oaiapp_x", "subject")).await;
+        let context = AuthContext { store: &store };
+        let refresh = auth.ensure_fresh(SIGNIN_PROVIDER_ID, &context);
+        tokio::pin!(refresh);
+        let check = async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if server
+                        .requests()
+                        .iter()
+                        .any(|request| request.path == "/token")
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("token request should be sent");
+            assert!(gate.close_and_hold());
+            tokio::time::timeout(Duration::from_secs(2), gate.held_drained())
+                .await
+                .expect("held refresh should drain");
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                persisted_secret(&store).await.tokens.unwrap().refresh_token,
+                "old-refresh"
+            );
+            tokio::time::timeout(Duration::from_secs(1), store.lock())
+                .await
+                .expect("store lock should be released")
+                .unwrap();
+        };
+        tokio::select! {
+            biased;
+            _ = &mut refresh => panic!("ensure_fresh must stay pending"),
+            _ = check => {}
+        }
     }
 
     #[tokio::test]

@@ -18,6 +18,7 @@ pub const EXIT_WAIT: Duration = Duration::from_secs(
 struct RefreshState {
     closed: bool,
     in_flight: usize,
+    holding: bool,
 }
 
 /// Prevents refresh requests while a host is exiting, and tracks active ones.
@@ -40,7 +41,7 @@ impl RefreshGate {
             return None;
         }
         state.in_flight += 1;
-        Some(RefreshPermit(self.clone()))
+        Some(RefreshPermit(Some(self.clone())))
     }
 
     /// Closes the gate and reports whether a refresh was active.
@@ -48,6 +49,40 @@ impl RefreshGate {
         let mut state = self.state.lock().expect("refresh gate poisoned");
         state.closed = true;
         state.in_flight != 0
+    }
+
+    /// Closes the gate; refreshes in flight now will never return to their callers.
+    /// Returns whether the gate holds a refresh.
+    pub fn close_and_hold(&self) -> bool {
+        let mut state = self.state.lock().expect("refresh gate poisoned");
+        if state.holding {
+            return true;
+        }
+        state.closed = true;
+        if state.in_flight != 0 {
+            state.holding = true;
+        }
+        state.holding
+    }
+
+    /// Whether an exiting host holds a refresh (see [`Self::close_and_hold`]).
+    pub fn is_holding(&self) -> bool {
+        self.state.lock().expect("refresh gate poisoned").holding
+    }
+
+    /// Resolves once the gate holds and no refresh is in flight: the held refresh is
+    /// saved or has failed, and its caller will never hear of it. Pending otherwise.
+    pub async fn held_drained(&self) {
+        loop {
+            let done = {
+                let state = self.state.lock().expect("refresh gate poisoned");
+                state.holding && state.in_flight == 0
+            };
+            if done {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Waits briefly for active refreshes so their rotated tokens can be saved.
@@ -85,12 +120,25 @@ impl RefreshGate {
 }
 
 /// Keeps a refresh counted until its request and credential save finish.
-pub(crate) struct RefreshPermit(Arc<RefreshGate>);
+pub(crate) struct RefreshPermit(Option<Arc<RefreshGate>>);
+
+impl RefreshPermit {
+    /// Ends the permit and says whether the gate holds, under one lock, so that
+    /// `close_and_hold` either saw this refresh in flight or its caller sees no hold.
+    pub(crate) fn release(mut self) -> bool {
+        let gate = self.0.take().expect("refresh permit already released");
+        let mut state = gate.state.lock().expect("refresh gate poisoned");
+        state.in_flight -= 1;
+        state.holding
+    }
+}
 
 impl Drop for RefreshPermit {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("refresh gate poisoned");
-        state.in_flight -= 1;
+        if let Some(gate) = self.0.take() {
+            let mut state = gate.state.lock().expect("refresh gate poisoned");
+            state.in_flight -= 1;
+        }
     }
 }
 
@@ -101,6 +149,61 @@ mod tests {
     #[test]
     fn close_reports_nothing_in_flight_when_idle() {
         assert!(!RefreshGate::default().close());
+    }
+
+    #[test]
+    fn close_and_hold_with_nothing_in_flight_does_not_hold() {
+        let gate = Arc::new(RefreshGate::default());
+        assert!(!gate.close_and_hold());
+        assert!(!gate.is_holding());
+        assert!(gate.try_begin().is_none());
+    }
+
+    #[test]
+    fn close_and_hold_holds_a_refresh_in_flight() {
+        let gate = Arc::new(RefreshGate::default());
+        let permit = gate.try_begin().unwrap();
+        assert!(gate.close_and_hold());
+        assert!(gate.is_holding());
+        drop(permit);
+        assert!(gate.close_and_hold());
+    }
+
+    #[test]
+    fn release_reports_the_hold() {
+        let gate = Arc::new(RefreshGate::default());
+        let permit = gate.try_begin().unwrap();
+        assert!(gate.close_and_hold());
+        assert!(permit.release());
+        assert_eq!(gate.state.lock().unwrap().in_flight, 0);
+
+        let gate = Arc::new(RefreshGate::default());
+        let permit = gate.try_begin().unwrap();
+        gate.close();
+        assert!(!permit.release());
+        assert_eq!(gate.state.lock().unwrap().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn held_drained_waits_for_a_hold_and_for_the_drain() {
+        let gate = Arc::new(RefreshGate::default());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), gate.held_drained())
+                .await
+                .is_err()
+        );
+
+        let permit = gate.try_begin().unwrap();
+        gate.close_and_hold();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), gate.held_drained())
+                .await
+                .is_err()
+        );
+        drop(permit);
+        tokio::time::timeout(Duration::from_secs(1), gate.held_drained())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
