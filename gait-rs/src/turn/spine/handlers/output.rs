@@ -288,6 +288,55 @@ mod tests {
         assert_eq!(value, original);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_finalize_keeps_the_detached_process_record() {
+        for (presentation, expected_is_error) in [
+            (crate::types::OutputPresentation::ModelPreview, None),
+            (crate::types::OutputPresentation::CodemodeFull, Some(true)),
+        ] {
+            let gait_dir = tempfile::tempdir().unwrap();
+            let path =
+                crate::tools::prepare_tool_output_path(&gait_dir.path(), "s-detached", "shell")
+                    .unwrap();
+            let capture = crate::tools::OutputCapture::create(path).unwrap();
+            std::fs::remove_file(capture.path()).unwrap();
+            let original = "the original result";
+            let process = crate::proto::gait::sandbox::v1::ProcessRecordProto {
+                name: "background-shell".into(),
+                pid: 1234,
+                pgid: 1234,
+                started_at: 987654,
+                cmd: "sleep 10".into(),
+                cwd: "/tmp/work".into(),
+                log_path: "/tmp/work/process.log".into(),
+                session: "s-detached".into(),
+            };
+            let feedback = Feedback {
+                result: Some(
+                    serde_json::from_value(serde_json::Value::String(original.into())).unwrap(),
+                ),
+                process: Some(process.clone()),
+                ..Default::default()
+            };
+
+            let finalized = finalize_feedback(
+                feedback,
+                gait_dir.path(),
+                "s-detached",
+                "shell",
+                Some(capture),
+                presentation,
+                presentation,
+            );
+
+            assert_eq!(finalized.is_error, expected_is_error);
+            assert_eq!(finalized.process, Some(process));
+            let result = serde_json::to_value(finalized.result.unwrap()).unwrap();
+            assert_ne!(result, serde_json::Value::String(original.into()));
+        }
+    }
+
     // References `gait_codemode::Limits` directly to prove the finalizer
     // bounds against the *real* Code Mode budget, not a test-only stand-in —
     // meaningless (and unlinked) without the `code-mode` feature.
