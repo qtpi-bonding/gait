@@ -53,10 +53,15 @@ pub struct SessionMap(
 pub struct SettleOnDrop {
     map: SessionMap,
     limit: Duration,
+    refreshes: Arc<gait_auth::refresh_gate::RefreshGate>,
 }
 
 impl Drop for SettleOnDrop {
     fn drop(&mut self) {
+        if self.refreshes.close() {
+            self.map.stop_live_turns();
+            self.refreshes.wait_drained();
+        }
         self.map.settle(self.limit);
     }
 }
@@ -73,9 +78,41 @@ impl SessionMap {
     }
 
     pub fn settle_on_drop(&self) -> SettleOnDrop {
+        self.settle_guard(
+            SETTLE_LIMIT,
+            gait_auth::refresh_gate::RefreshGate::process(),
+        )
+    }
+
+    fn settle_guard(
+        &self,
+        limit: Duration,
+        refreshes: Arc<gait_auth::refresh_gate::RefreshGate>,
+    ) -> SettleOnDrop {
         SettleOnDrop {
             map: self.clone(),
-            limit: SETTLE_LIMIT,
+            limit,
+            refreshes,
+        }
+    }
+
+    /// A refresh may have rotated the server token, so exit waits for it to be
+    /// saved or to fail. Live turns stop first so none starts a brain or tool
+    /// during that wait; with no refresh in flight nothing changes.
+    fn stop_live_turns(&self) {
+        let pending = {
+            let mut sessions = self.0.lock().unwrap();
+            sessions
+                .values_mut()
+                .map(|entry| (entry.cascade.clone(), entry.join.take()))
+                .collect::<Vec<_>>()
+        };
+
+        for (cascade, join) in pending {
+            if let Some(stop) = cascade.and_then(|cascade| cascade.kill_in_background()) {
+                self.track(Some(stop));
+            }
+            self.track(join);
         }
     }
 
@@ -1119,5 +1156,127 @@ mod tests {
         let m = SessionMap::new();
         m.record_idempotency_key("nope", "k1");
         assert!(!m.has_seen_idempotency_key("nope", "k1"));
+    }
+
+    #[test]
+    fn a_settle_waits_past_its_limit_until_the_refreshed_token_is_saved() {
+        use gait_auth::store::CredentialStore;
+        use gait_auth::{AuthContext, AuthMethod};
+
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let server = runtime.block_on(gait_auth::testing::StubServer::new());
+        server.respond_after(
+            "/token",
+            Duration::from_millis(600),
+            200,
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        );
+        let endpoints = gait_auth::signin::Endpoints {
+            authorize: format!("{}/authorize", server.base_url()),
+            token: format!("{}/token", server.base_url()),
+            revoke: format!("{}/revoke", server.base_url()),
+        };
+        let gate = Arc::new(gait_auth::refresh_gate::RefreshGate::default());
+        let auth = gait_auth::signin::ChatGptSignIn::for_tests(endpoints, Arc::new(|| 100))
+            .with_refresh_gate(gate.clone());
+        let temp = tempfile::TempDir::new().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            temp.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let auth_path = temp.path().join("auth.json");
+        let credential = gait_auth::SubscriptionCredential {
+            provider_id: "openai-signin".into(),
+            method_id: "chatgpt-signin".into(),
+            version: 1,
+            expires_at_unix_s: Some(2000),
+            account_label: Some("test@example.com".into()),
+            secret: serde_json::json!({
+                "client_id": "oaiapp_test",
+                "host_id": "urn:uuid:test",
+                "subject": "subject",
+                "tokens": {
+                    "access_token": "old-access",
+                    "refresh_token": "old-refresh",
+                    "id_token": "old-id",
+                    "scopes": ["chatgpt.tokens.use.direct"],
+                    "expires_at_unix_s": 2000,
+                    "earliest_refresh_at_unix_s": null
+                }
+            }),
+        };
+        gait_state::auth::write_subscription_credential_to(
+            &auth_path,
+            "openai-signin",
+            &credential,
+        )
+        .unwrap();
+
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
+        let thread_map = map.clone();
+        let thread_runtime = runtime.clone();
+        let thread_auth = auth;
+        let thread_path = auth_path.clone();
+        let turn = std::thread::spawn(move || {
+            let store = gait_state::auth_store::FileCredentialStore::new(thread_path);
+            thread_runtime.block_on(async move {
+                thread_auth
+                    .ensure_fresh("openai-signin", &AuthContext { store: &store })
+                    .await
+                    .unwrap();
+            });
+            drop(thread_map);
+        });
+        map.set_turn_thread("session", turn);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server
+            .requests()
+            .iter()
+            .any(|request| request.path == "/token")
+        {
+            assert!(Instant::now() < deadline, "refresh request did not arrive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(map.settle_guard(Duration::from_millis(50), gate));
+
+        let store = runtime.block_on(async {
+            let store = gait_state::auth_store::FileCredentialStore::new(auth_path);
+            let guard = store.lock().await.unwrap();
+            guard.read("openai-signin").unwrap().unwrap()
+        });
+        assert_eq!(store.secret["tokens"]["refresh_token"], "new-refresh");
+        assert!(map.0.lock().unwrap().get("session").unwrap().join.is_none());
+    }
+
+    #[test]
+    fn a_settle_without_a_refresh_leaves_live_turns_alone() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
+        let (release, blocked) = mpsc::channel();
+        let turn = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+        });
+        map.set_turn_thread("session", turn);
+        let started = Instant::now();
+        drop(map.settle_guard(
+            Duration::from_millis(50),
+            Arc::new(gait_auth::refresh_gate::RefreshGate::default()),
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let sessions = map.0.lock().unwrap();
+        let join = sessions.get("session").unwrap().join.as_ref().unwrap();
+        assert!(!join.is_finished());
+        drop(sessions);
+        release.send(()).unwrap();
+        map.drain();
     }
 }

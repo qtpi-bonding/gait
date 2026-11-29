@@ -15,6 +15,7 @@ gait-state = { path = "../gait-state" }
 gait-identity = { path = "../gait-identity" }
 gait-proto = { path = "../gait-proto" }
 gait-events = { path = "../gait-events" }
+gait-auth = { path = "../gait-auth" }
 concord-telemetry = { workspace = true }
 tracing = "0.1"
 coded-error = { workspace = true, features = ["cli", "acp", "anyhow"] }
@@ -46,6 +47,9 @@ pbjson-types = "0.7"
 prost = "0.13"
 identity-crypto = { workspace = true, features = ["testkit"] }
 identity-keyfile = { workspace = true, features = ["testkit"] }
+gait-auth = { path = "../gait-auth", features = ["testing"] }
+serial_test = "3"
+libc = "0.2"
 
 # All gait-acp integration tests that share no process-global state are
 # modules of this one program (tests/main.rs): one binary instead of many
