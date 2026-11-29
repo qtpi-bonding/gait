@@ -240,26 +240,29 @@ fn stop_requested(signal_slot: Option<&SignalSlot>) -> bool {
 
 const CREDENTIAL_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Runs `work` until it finishes or a stop has exceeded `grace`.
+///
+/// The caller must await a returned handle before its runtime ends.
 async fn finish_unless_stopped<T: Send + 'static>(
     signal_slot: Option<&SignalSlot>,
     grace: std::time::Duration,
     work: impl std::future::Future<Output = T> + Send + 'static,
-) -> anyhow::Result<Option<T>> {
+) -> anyhow::Result<Result<T, tokio::task::JoinHandle<T>>> {
     let Some(signal_slot) = signal_slot else {
-        return Ok(Some(work.await));
+        return Ok(Ok(work.await));
     };
 
     let mut task = tokio::spawn(crate::trace::in_current_span(work));
     loop {
         if stop_requested(Some(signal_slot)) {
             return match tokio::time::timeout(grace, &mut task).await {
-                Ok(result) => Ok(Some(result?)),
-                Err(_) => Ok(None),
+                Ok(result) => Ok(Ok(result?)),
+                Err(_) => Ok(Err(task)),
             };
         }
         tokio::select! {
             result = &mut task => {
-                return Ok(Some(result?));
+                return Ok(Ok(result?));
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
         }
@@ -571,10 +574,31 @@ async fn relay_brain_turn_inner(
     let credential = match crate::auth::resolve_credential_lease_result(provider) {
         Ok(lease) => {
             let provider = provider.to_owned();
-            finish_unless_stopped(signal_slot, CREDENTIAL_STOP_GRACE, async move {
+            let finished = finish_unless_stopped(signal_slot, CREDENTIAL_STOP_GRACE, async move {
                 prepare_credential(&provider, lease).await
             })
-            .await?
+            .await?;
+            match finished {
+                Ok(credential) => Some(credential),
+                Err(handle) => {
+                    let stopped = lifecycle::record_stopped_before_brain(
+                        sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
+                    );
+                    // The server may already have rotated the refresh token.
+                    if handle.await.is_err() {
+                        diag.debug(
+                            &crate::diagnostic::DiagRecord::lifecycle(
+                                session_id,
+                                crate::diagnostic::Phase::TurnBegin,
+                                crate::diagnostic::PhaseEvent::Error,
+                                "credential refresh task failed after a stop",
+                            )
+                            .to_json_line(),
+                        );
+                    }
+                    return stopped;
+                }
+            }
         }
         Err(error) => Some(Err(error.into())),
     };
@@ -1213,12 +1237,15 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(result.is_none());
+        let Err(handle) = result else {
+            panic!("slow work was not abandoned after the grace period");
+        };
         assert!(started.elapsed() < Duration::from_secs(2));
+        handle.abort();
     }
 
     #[tokio::test]
-    async fn abandoned_work_still_finishes() {
+    async fn abandoned_work_can_be_awaited_to_the_end() {
         let slot = std::sync::Arc::new(std::sync::Mutex::new(StopSlot {
             stop_requested: true,
             ..Default::default()
@@ -1228,14 +1255,14 @@ mod tests {
         let result = finish_unless_stopped(Some(&slot), Duration::from_millis(100), async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
             work_finished.store(true, Ordering::SeqCst);
+            7
         })
         .await
         .unwrap();
-        assert!(result.is_none());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !finished.load(Ordering::SeqCst) && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        let Err(handle) = result else {
+            panic!("work was not abandoned after the grace period");
+        };
+        assert_eq!(handle.await.unwrap(), 7);
         assert!(finished.load(Ordering::SeqCst));
     }
 
@@ -1253,7 +1280,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(result, Some(42));
+        assert!(matches!(result, Ok(42)));
     }
 
     #[tokio::test]
@@ -1264,7 +1291,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(result, Some(42));
+        assert!(matches!(result, Ok(42)));
     }
 
     fn cancellation_event(
