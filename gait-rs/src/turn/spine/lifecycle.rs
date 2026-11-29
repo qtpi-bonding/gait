@@ -387,6 +387,7 @@ fn append_orphan_tool_result(
 /// distinct from the in-finalize `"error"` / `"max_steps"` reasons emitted by
 /// `run_result_proto`, which the brain emits itself when it owns the turn.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
 pub(crate) async fn teardown(
     sink: &mut dyn crate::port::output::TurnSink,
     inflight: tokio::task::JoinSet<()>,
@@ -451,9 +452,6 @@ pub(crate) async fn teardown(
             session_id,
         );
     }
-    #[cfg(not(feature = "telemetry"))]
-    std::hint::black_box(brain_pid);
-
     // Synthesize a ToolResult for each orphaned ToolCall (brain was killed before
     // it could emit results). Tools that completed already have real results in the
     // log; only call_ids still in pending_calls are orphans. Reap first: a failed
@@ -493,6 +491,7 @@ pub(crate) async fn teardown(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
 fn settle_turn(
     sink: &mut dyn crate::port::output::TurnSink,
     git: &crate::turn::SessionGit,
@@ -507,11 +506,6 @@ fn settle_turn(
     stopped: bool,
     early_exit: Option<String>,
 ) -> anyhow::Result<crate::proto::gait::log::v1::RunResult> {
-    #[cfg(not(feature = "telemetry"))]
-    {
-        std::hint::black_box((turn_id, model));
-    }
-
     if stopped {
         let has_signal = log.events().iter().any(|event| {
             event.run == Some(started.run.index)

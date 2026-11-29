@@ -34,6 +34,7 @@ fn sealed_mechanism_is_not_named_by_consumers() {
         "turn::hand",
         "relay_brain_turn",
         "SignalSlot",
+        "StopSlot",
         "ProfileInputs",
         "__brain",
     ];

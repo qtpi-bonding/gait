@@ -227,12 +227,30 @@ fn assert_stop_before_brain(dir: &Path, sid: &str, sink: &CauseSink) {
     let cancellation = events
         .iter()
         .find_map(|event| match event_kind(event) {
-            Some(payload::Kind::CancellationSignal(signal)) => Some(signal),
+            Some(payload::Kind::CancellationSignal(signal)) => Some((event, signal)),
             _ => None,
         })
         .unwrap();
+    let (cancellation_event, cancellation) = cancellation;
     assert_eq!(cancellation.actor_id, "svc");
+    assert_eq!(
+        cancellation.actor_kind,
+        gait_core::proto::gait::log::v1::CancelActorKind::Orchestrator as i32
+    );
     assert_eq!(cancellation.reason.as_deref(), Some("why"));
+    let turn_result = events
+        .iter()
+        .find_map(|event| match event_kind(event) {
+            Some(payload::Kind::TurnResult(result)) => Some(result),
+            _ => None,
+        })
+        .unwrap();
+    match turn_result.outcome.as_ref() {
+        Some(turn_result::Outcome::Cancelled(cancelled)) => {
+            assert_eq!(cancelled.signal_event_id, cancellation_event.id);
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
     let run_cancelled = events
         .iter()
         .find_map(|event| match event_kind(event) {
@@ -240,6 +258,15 @@ fn assert_stop_before_brain(dir: &Path, sid: &str, sink: &CauseSink) {
             _ => None,
         })
         .unwrap();
+    let cancellation_index = events
+        .iter()
+        .position(|event| event.id == cancellation_event.id)
+        .unwrap();
+    let run_cancelled_index = events
+        .iter()
+        .position(|event| matches!(event_kind(event), Some(payload::Kind::RunCancelled(_))))
+        .unwrap();
+    assert!(run_cancelled_index > cancellation_index);
     assert!(run_cancelled
         .final_state
         .as_ref()

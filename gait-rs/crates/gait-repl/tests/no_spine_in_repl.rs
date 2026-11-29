@@ -34,6 +34,7 @@ fn repl_does_not_reference_sealed_mechanism() {
             "turn::spine",
             "relay_brain_turn",
             "SignalSlot",
+            "StopSlot",
             "ProfileInputs",
         ],
         &mut hits,
