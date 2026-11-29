@@ -2,7 +2,8 @@
 //! in-process agent<->client connection via the `_gait_acp_test/fs_probe` hook
 //! (build_agent_with_fs_probe). The client serves fs/read_text_file &
 //! fs/write_text_file from an in-memory buffer map; a path containing
-//! "err-read"/"err-write" makes that handler return a JSON-RPC error.
+//! "err-read"/"err-write" makes that handler return a JSON-RPC error; only a
+//! resource-not-found read is treated as a missing (new) file.
 use agent_client_protocol::schema::v1::{
     ClientCapabilities, FileSystemCapabilities, InitializeRequest, NewSessionRequest,
     PromptRequest, ReadTextFileRequest, ReadTextFileResponse, SessionId, StopReason,
@@ -37,8 +38,13 @@ async fn run_probe(req: FsProbeRequest, fs: Fs) -> FsProbeResponse {
                     let fs = fs.clone();
                     async move {
                         let p = r.path.to_string_lossy().to_string();
+                        if p.contains("missing") {
+                            return resp.respond_with_error(
+                                agent_client_protocol::Error::resource_not_found(None),
+                            );
+                        }
                         if p.contains("err-read") {
-                            return resp.respond_with_internal_error("no such file".to_string());
+                            return resp.respond_with_internal_error("read failed".to_string());
                         }
                         let content = fs.lock().unwrap().get(&p).cloned().unwrap_or_default();
                         resp.respond(ReadTextFileResponse::new(content))
@@ -115,7 +121,23 @@ async fn delegated_write_persists_to_client() {
 }
 
 #[tokio::test]
-async fn read_error_maps_to_none_not_err() {
+async fn a_not_found_read_maps_to_none() {
+    let fs: Fs = Arc::new(Mutex::new(HashMap::new()));
+    let resp = run_probe(
+        FsProbeRequest {
+            session_id: SessionId::new("s"),
+            path: "/missing/x".into(),
+            write: None,
+        },
+        fs,
+    )
+    .await;
+    assert_eq!(resp.content, None);
+    assert_eq!(resp.error, None);
+}
+
+#[tokio::test]
+async fn any_other_read_error_surfaces_as_err() {
     let fs: Fs = Arc::new(Mutex::new(HashMap::new()));
     let resp = run_probe(
         FsProbeRequest {
@@ -126,11 +148,10 @@ async fn read_error_maps_to_none_not_err() {
         fs,
     )
     .await;
-    // Error -> empty/new-file: Ok(None), NOT Err. The swallow is the point.
     assert_eq!(resp.content, None);
-    assert_eq!(
-        resp.error, None,
-        "a read error must be swallowed to None, not surfaced"
+    assert!(
+        resp.error.is_some(),
+        "non-not-found read errors must surface"
     );
 }
 
