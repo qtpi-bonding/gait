@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -188,6 +189,10 @@ struct Run {
 }
 impl Run {
     fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
+        Self::start_with(plan, None)
+    }
+
+    fn start_with(plan: HashMap<(Role, usize), Reply>, brain_exe: Option<&Path>) -> Self {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let code = tmp.path().join("code");
@@ -262,6 +267,9 @@ impl Run {
         let stdout = tmp.path().join("stdout");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gait"));
         base(&mut cmd);
+        if let Some(brain_exe) = brain_exe {
+            cmd.env("GAIT_BRAIN_EXE", brain_exe);
+        }
         let child = cmd
             .args([
                 "--gait-dir",
@@ -348,6 +356,40 @@ impl Drop for Run {
             libc::kill(-self.pid(), libc::SIGKILL);
         }
         let _ = self.child.wait();
+        sweep_run_processes(&self.gd, self._tmp.path());
+    }
+}
+
+fn sweep_run_processes(gd: &Path, tmp: &Path) {
+    let gd = gd.as_os_str().as_encoded_bytes();
+    let tmp = fs::canonicalize(tmp).unwrap();
+    let own_pid = std::process::id() as i32;
+    for pass in 0..20 {
+        let mut found = false;
+        for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            if pid == own_pid {
+                continue;
+            }
+            let cmdline_matches = fs::read(entry.path().join("cmdline"))
+                .map(|cmdline| cmdline.windows(gd.len()).any(|window| window == gd))
+                .unwrap_or(false);
+            let cwd_matches = fs::read_link(entry.path().join("cwd"))
+                .map(|cwd| cwd.starts_with(&tmp))
+                .unwrap_or(false);
+            if cmdline_matches || cwd_matches {
+                found = true;
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        if !found || pass == 19 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -556,7 +598,11 @@ fn a_subagents_leftover_dies_with_its_turn_and_the_parent_lives() {
 
 fn nested_plan() -> HashMap<(Role, usize), Reply> {
     let mut p = HashMap::new();
-    p.insert((Role::Parent, 0), spawn("CHILD-TASK"));
+    p.insert(
+        (Role::Parent, 0),
+        shell("setsid sleep 300 >/dev/null 2>&1 < /dev/null & echo $! > parent-bg.pid"),
+    );
+    p.insert((Role::Parent, 1), spawn("CHILD-TASK"));
     p.insert((Role::Child, 0), spawn("DEEP-TASK"));
     p.insert(
         (Role::Deep, 0),
@@ -566,6 +612,8 @@ fn nested_plan() -> HashMap<(Role, usize), Reply> {
 }
 fn stopping(kill: i32) {
     let mut r = Run::start(nested_plan());
+    let bg = wait_file(&r.code, "parent-bg.pid");
+    r.record(&[bg]);
     let deep = wait_file(&r.code, "deep.pid");
     r.record(&[deep]);
     let ready = r.code.join("deep-ready");
@@ -597,6 +645,11 @@ fn stopping(kill: i32) {
             assert!(wait_dead(p, 10), "pid {p} survived; {}", context(&r));
         }
         assert!(wait_dead(deep, 10), "deep survived; {}", context(&r));
+        assert!(
+            wait_dead(bg, 10),
+            "the parent's own background process survived; {}",
+            context(&r)
+        );
     } else if kill == libc::SIGTERM {
         for p in ds.into_iter().filter(|p| *p != deep) {
             assert!(wait_dead(p, 10), "pid {p} survived; {}", context(&r));
@@ -605,6 +658,63 @@ fn stopping(kill: i32) {
         eprintln!("nothing asserted");
     }
 }
+
+#[test]
+#[serial]
+fn a_parent_killed_during_a_childs_startup_leaves_no_process() {
+    let mut p = HashMap::new();
+    p.insert(
+        (Role::Parent, 0),
+        shell("setsid sleep 300 >/dev/null 2>&1 < /dev/null & echo $! > parent-bg.pid"),
+    );
+    p.insert((Role::Parent, 1), spawn("CHILD-TASK"));
+    p.insert((Role::Child, 0), shell("sleep 300"));
+
+    let wrapper_tmp = tempfile::TempDir::new().unwrap();
+    let wrapper = wrapper_tmp.path().join("brain-wrapper");
+    let mark = wrapper_tmp.path().join("wrapper.pid");
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = run ]; then echo $$ > '{}.tmp'; mv '{}.tmp' '{}'; sleep 2; fi\nexec '{}' \"$@\"\n",
+        mark.display(),
+        mark.display(),
+        mark.display(),
+        env!("CARGO_BIN_EXE_gait"),
+    );
+    fs::write(&wrapper, script).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut r = Run::start_with(p, Some(&wrapper));
+    let bg = wait_file(&r.code, "parent-bg.pid");
+    r.record(&[bg]);
+    let wrapper_pid = wait_file(wrapper_tmp.path(), "wrapper.pid");
+    r.record(&[wrapper_pid]);
+    let brain = find_brain(r.pid());
+    let cg = cgroup_mode(brain);
+    eprintln!(
+        "containment mode: {}",
+        if cg { "cgroup" } else { "process-group" }
+    );
+
+    unsafe {
+        libc::kill(r.pid(), libc::SIGKILL);
+    }
+    r.finish();
+    if cg {
+        assert!(
+            wait_dead(wrapper_pid, 10),
+            "the wrapper process survived; {}",
+            context(&r)
+        );
+        assert!(
+            wait_dead(bg, 10),
+            "the parent's own background process survived; {}",
+            context(&r)
+        );
+    } else {
+        eprintln!("nothing asserted");
+    }
+}
+
 #[test]
 #[serial]
 fn stopping_the_parent_kills_a_nested_subagent() {

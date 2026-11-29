@@ -745,6 +745,24 @@ mod linux {
         base
     }
 
+    fn nested_work_parent_and_creator(path: &std::path::Path) -> Option<(std::path::PathBuf, i32)> {
+        let subagent = if path.file_name().and_then(|n| n.to_str()) == Some(SUBAGENT_WORK) {
+            path.parent()?
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(SUBAGENT_PREFIX))
+        {
+            path
+        } else {
+            return None;
+        };
+        let name = subagent.file_name()?.to_str()?;
+        let rest = name.strip_prefix(SUBAGENT_PREFIX)?;
+        let pid = rest.split('-').next()?.parse().ok()?;
+        Some((subagent.parent()?.to_path_buf(), pid))
+    }
+
     unsafe fn add_cgroup_move_pre_exec(cmd: &mut Command, dir: &std::path::Path) {
         let path = std::ffi::CString::new(dir.join("cgroup.procs").to_string_lossy().as_bytes())
             .expect("cgroup path cannot contain NUL");
@@ -784,11 +802,20 @@ mod linux {
             let _ = std::fs::write(&kill_file, "1");
             return;
         }
-        if let Ok(contents) = std::fs::read_to_string(dir.join("cgroup.procs")) {
-            for line in contents.lines() {
-                if let Ok(pid) = line.trim().parse::<i32>() {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
+        kill_members(dir);
+    }
+
+    fn kill_members(dir: &std::path::Path) {
+        let self_pid = std::process::id() as i32;
+        for group in cgroup_dirs(dir) {
+            if let Ok(contents) = std::fs::read_to_string(group.join("cgroup.procs")) {
+                for line in contents.lines() {
+                    if let Ok(pid) = line.trim().parse::<i32>() {
+                        if pid > 0 && pid != self_pid {
+                            unsafe {
+                                libc::kill(pid, libc::SIGKILL);
+                            }
+                        }
                     }
                 }
             }
@@ -840,9 +867,18 @@ mod linux {
                 }
                 if let Ok(guard) = self.detached_dir.lock() {
                     if let Some(ref dir) = *guard {
-                        // Same draining caveat as above: retry briefly, then
-                        // give up. Failure is harmless.
-                        if !remove_cgroup_dir_with_retry(dir, 20, Duration::from_millis(50)) {
+                        let nested = self
+                            .cgroup_dir
+                            .as_deref()
+                            .and_then(nested_work_parent_and_creator)
+                            .is_some();
+                        // A nested subagent does not wait because a detached peer may still be in the directory.
+                        let (attempts, pause) = if nested {
+                            (1, Duration::ZERO)
+                        } else {
+                            (20, Duration::from_millis(50))
+                        };
+                        if !remove_cgroup_dir_with_retry(dir, attempts, pause) {
                             // Best-effort: failure (e.g. EBUSY) is harmless.
                         }
                     }
@@ -1097,14 +1133,14 @@ mod linux {
     /// Spawn a background task that watches the parent process via pidfd.
     /// When the parent dies (even SIGKILL), calls kill_all() on the inherited containment.
     /// Only relevant when we are a subagent (inherited = true).
-    pub fn spawn_pidfd_watch(containment: Arc<dyn Containment>, parent_pid: i32) {
+    /// The returned bool is true when the process is already gone and no watch was installed.
+    pub fn spawn_pidfd_watch(containment: Arc<dyn Containment>, parent_pid: i32) -> bool {
         use std::os::unix::io::{FromRawFd, OwnedFd};
         use tokio::io::unix::AsyncFd;
 
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, parent_pid, 0) };
         if fd < 0 {
-            // pidfd_open not available or parent already dead — skip watch.
-            return;
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         }
         let raw_fd = fd as std::os::unix::io::RawFd;
         // Mark non-blocking so AsyncFd can poll it.
@@ -1124,6 +1160,7 @@ mod linux {
             let _ = async_fd.readable().await;
             let _ = containment.kill_all();
         });
+        false
     }
 
     // ── factory ────────────────────────────────────────────────────────────────
@@ -1133,28 +1170,23 @@ mod linux {
             let arc: Arc<dyn Containment> = Arc::new(CgroupContainment::new_inherited(handle));
             // Watch the parent process via pidfd: if parent dies (even SIGKILL),
             // kill_all() the inherited group so orphaned children don't linger.
-            let parent_pid = unsafe { libc::getppid() };
-            let watch = if let Some(path) = arc.handle() {
-                let path = std::path::Path::new(&path);
-                let is_work = path.file_name().and_then(|n| n.to_str()) == Some(SUBAGENT_WORK);
-                let is_subagent = path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(SUBAGENT_PREFIX));
-                if is_work && is_subagent {
-                    path.parent().and_then(std::path::Path::parent).map(|p| {
-                        Arc::new(CgroupContainment::new_inherited(
-                            p.to_string_lossy().into_owned(),
-                        )) as Arc<dyn Containment>
-                    })
-                } else {
-                    None
-                }
+            let nested = arc
+                .handle()
+                .and_then(|handle| nested_work_parent_and_creator(std::path::Path::new(&handle)));
+            let is_nested = nested.is_some();
+            let (watch, parent_pid) = if let Some((parent, creator)) = nested {
+                (
+                    Arc::new(CgroupContainment::new_inherited(
+                        parent.to_string_lossy().into_owned(),
+                    )) as Arc<dyn Containment>,
+                    creator,
+                )
             } else {
-                None
+                (arc.clone(), unsafe { libc::getppid() })
             };
-            spawn_pidfd_watch(watch.unwrap_or_else(|| arc.clone()), parent_pid);
+            if spawn_pidfd_watch(watch.clone(), parent_pid) && is_nested {
+                let _ = watch.kill_all();
+            }
             arc
         } else {
             let c = CgroupContainment::new_owner();
@@ -1207,8 +1239,13 @@ mod linux {
         fn wait_dead(child: &mut Child, deadline: Duration) -> Option<std::process::ExitStatus> {
             let end = Instant::now() + deadline;
             loop {
-                if let Some(status) = child.try_wait().expect("try_wait") {
-                    return Some(status);
+                match child.try_wait() {
+                    Ok(Some(status)) => return Some(status),
+                    Ok(None) => {}
+                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                        return Some(std::process::ExitStatus::from_raw(libc::SIGKILL));
+                    }
+                    Err(error) => panic!("try_wait: {error}"),
                 }
                 if Instant::now() >= end {
                     return None;
@@ -1218,8 +1255,13 @@ mod linux {
         }
 
         fn kill_and_wait(child: &mut Child) {
-            if child.try_wait().expect("try_wait before cleanup").is_none() {
-                let _ = child.kill();
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    let _ = child.kill();
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
+                Err(error) => panic!("try_wait before cleanup: {error}"),
             }
             let _ = child.wait();
         }
@@ -1951,6 +1993,117 @@ mod linux {
                 detached_base(std::path::Path::new("/a/work")),
                 std::path::PathBuf::from("/a/work")
             );
+        }
+
+        #[tokio::test]
+        async fn a_dead_parent_at_startup_kills_the_parents_group() {
+            let Some(owner) = owner_for_mode(true) else {
+                return;
+            };
+            let dir = test_dir();
+            let mut creator = Command::new("true").spawn().expect("spawn creator");
+            let creator_pid = creator.id();
+            creator.wait().expect("wait creator");
+
+            let subagent =
+                owner.handle().unwrap().to_owned() + &format!("/subagent-{creator_pid}-0");
+            std::fs::create_dir_all(format!("{subagent}/work")).expect("create subagent");
+            let mut sleeper =
+                enrolled_script(&owner, ": > \"$READY\"; sleep 30", &dir.join("ready"), None);
+            wait_ready(&dir.join("ready"));
+
+            let containment = establish_linux(Some(subagent));
+            assert!(wait_dead(&mut sleeper, Duration::from_secs(2)).is_some());
+            owner.kill_all().expect("kill owner");
+            kill_and_wait(&mut sleeper);
+            drop(containment);
+            std::fs::remove_dir_all(dir).ok();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_nested_watch_kills_the_parents_group_when_the_group_creator_exits() {
+            let Some(owner) = owner_for_mode(true) else {
+                return;
+            };
+            let dir = test_dir();
+            let mut creator = Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn creator");
+            let subagent =
+                owner.handle().unwrap().to_owned() + &format!("/subagent-{}-0", creator.id());
+            std::fs::create_dir_all(format!("{subagent}/work")).expect("create subagent");
+            let mut sleeper =
+                enrolled_script(&owner, ": > \"$READY\"; sleep 30", &dir.join("ready"), None);
+            wait_ready(&dir.join("ready"));
+
+            let containment = establish_linux(Some(subagent));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(sleeper.try_wait().expect("try_wait sleeper").is_none());
+            kill_and_wait(&mut creator);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if sleeper.try_wait().expect("try_wait sleeper").is_some() {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "sleeper survived");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            owner.kill_all().expect("kill owner");
+            kill_and_wait(&mut sleeper);
+            drop(containment);
+            std::fs::remove_dir_all(dir).ok();
+        }
+
+        #[tokio::test]
+        async fn the_kill_fallback_reaches_nested_groups() {
+            let Some(owner) = owner_for_mode(true) else {
+                return;
+            };
+            let dir = test_dir();
+            let group = owner.subagent_group().expect("subagent group");
+            let child = CgroupContainment::new_inherited(group.handle().unwrap().to_owned());
+            let mut sleeper =
+                enrolled_script(&child, ": > \"$READY\"; sleep 30", &dir.join("ready"), None);
+            wait_ready(&dir.join("ready"));
+            kill_members(&owner.cgroup_dir.clone().unwrap());
+            assert!(wait_dead(&mut sleeper, Duration::from_secs(2)).is_some());
+            owner.kill_all().expect("kill owner");
+            kill_and_wait(&mut sleeper);
+            std::fs::remove_dir_all(dir).ok();
+        }
+
+        #[tokio::test]
+        async fn a_subagents_drop_does_not_wait_for_its_detached_peer() {
+            let Some(owner) = owner_for_mode(true) else {
+                return;
+            };
+            let group = owner.subagent_group().expect("subagent group");
+            let child = CgroupContainment::new_inherited(group.handle().unwrap().to_owned());
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30");
+            let (mut peer, _) = child.spawn_detached(cmd).expect("spawn detached peer");
+            let detached_dir = child
+                .detached_dir
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("detached directory");
+            let started = Instant::now();
+            drop(child);
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "dropping subagent waited for detached peer"
+            );
+            assert!(peer.try_wait().expect("try_wait peer").is_none());
+            kill_and_wait(&mut peer);
+            assert!(remove_cgroup_dir_with_retry(
+                &detached_dir,
+                20,
+                Duration::from_millis(50)
+            ));
+            owner.kill_all().expect("kill owner");
         }
     }
 }

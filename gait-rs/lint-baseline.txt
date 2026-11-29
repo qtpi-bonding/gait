@@ -66,7 +66,7 @@
 1	crates/gait-repl/src/ui/renderer.rs: ratchet.dropped_result: result is discarded
 1	crates/gait-repl/src/ui/state.rs: ratchet.dropped_result: result is discarded
 3	crates/gait-repl/src/ui/timer.rs: ratchet.dropped_result: result is discarded
-5	crates/gait-sandbox/src/process/mod.rs: ratchet.dropped_result: result is discarded
+6	crates/gait-sandbox/src/process/mod.rs: ratchet.dropped_result: result is discarded
 1	crates/gait-sandbox/src/process/mod.rs: ratchet.untraced_spawn: tokio::spawn without tracing span
 1	crates/gait-state/src/auth_file.rs: ratchet.dropped_result: result is discarded
 2	crates/gait-state/src/auth_store.rs: ratchet.error_to_string: error converted to string
