@@ -10,12 +10,24 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gait_auth::SubscriptionCredential;
 use gait_auth::signin::{SignInSecret, SignInTokens};
+use gait_proto::gait::log::v1::{event, payload, turn_result};
+use gait_proto::gait::sandbox::v1::{Append, Signal, Terminated, signal};
+use gait_proto::wire::read_events;
+use identity_crypto::jwk_duo::GenerationService;
+use identity_crypto::{PrincipalId, PublicKeyDuo, SessionCredential, Timestamp};
+use identity_crypto::{delegate_device, mint_session, now_unix, pb, principal_id, signing_public};
+use identity_keyfile::testkit::TempIdentityDir;
+use message_attestation::{
+    DEFAULT_META_KEY, OutgoingMessage, UnsignedDelivery, attach, sign_delivery, sign_message,
+};
+use prost::Message;
+use serde_json::{Map, Value};
 use serial_test::serial;
 
 fn remove_inherited_env(command: &mut Command) {
@@ -39,6 +51,119 @@ struct Proxy {
     arrived: Receiver<()>,
     release: Sender<()>,
     connections: Arc<AtomicUsize>,
+}
+
+struct Author {
+    session: SessionCredential,
+    delegation: pb::KeyDelegation,
+}
+
+struct Deliverer {
+    id: PrincipalId,
+    device: identity_crypto::jwk_duo::KeyDuo,
+    delegation: pb::KeyDelegation,
+}
+
+struct Fixture {
+    agent: TempIdentityDir,
+    state: tempfile::TempDir,
+    deliverer: Deliverer,
+    author: Author,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let now = now_unix();
+        let root = GenerationService::generate_key_duo();
+        let device = GenerationService::generate_key_duo();
+        let id = principal_id(&root);
+        let delegation =
+            delegate_device(&root, &id, &PublicKeyDuo::from(&device), now, now + 86_400).unwrap();
+        let author_root = GenerationService::generate_key_duo();
+        let author_device = GenerationService::generate_key_duo();
+        let author_id = principal_id(&author_root);
+        let author_delegation = delegate_device(
+            &author_root,
+            &author_id,
+            &PublicKeyDuo::from(&author_device),
+            now,
+            now + 86_400,
+        )
+        .unwrap();
+        Self {
+            agent: TempIdentityDir::new(now, 86_400),
+            state: tempfile::TempDir::new().unwrap(),
+            deliverer: Deliverer {
+                id,
+                device,
+                delegation,
+            },
+            author: Author {
+                session: mint_session(
+                    author_device.signing_key_pair(),
+                    &signing_public(&author_root),
+                    now,
+                    now + 3600,
+                )
+                .unwrap(),
+                delegation: author_delegation,
+            },
+        }
+    }
+
+    fn meta(&self, delivery_id: &str, sequence: u64, message_id: &str) -> Map<String, Value> {
+        let now = now_unix();
+        let message = pb::Message {
+            message_id: message_id.into(),
+            to: vec![pb::Target {
+                target: Some(pb::target::Target::RoomId("room-general".into())),
+            }],
+            authored_at: Some(Timestamp {
+                seconds: now,
+                nanos: 0,
+            }),
+            body: "hi".into(),
+            ..Default::default()
+        };
+        let outgoing = OutgoingMessage {
+            message: sign_message(
+                &self.author.session,
+                self.author.delegation.clone(),
+                &self.deliverer.id.to_string(),
+                now,
+                &message,
+            )
+            .unwrap(),
+            via: vec![pb::Target {
+                target: Some(pb::target::Target::RoomId("room-general".into())),
+            }],
+        };
+        let keys = self.agent.load().unwrap();
+        let recipient_device = identity_keyfile::device_keys_at(&keys, now_unix())
+            .into_iter()
+            .next()
+            .unwrap();
+        let delivery = sign_delivery(
+            self.deliverer.device.signing_key_pair(),
+            &self.deliverer.delegation,
+            UnsignedDelivery {
+                delivery_id: delivery_id.into(),
+                recipient_id: keys.principal_id,
+                recipient_devices: vec![recipient_device],
+                sequence,
+                attested_at: Timestamp {
+                    seconds: now,
+                    nanos: 0,
+                },
+                messages: vec![outgoing],
+                names: vec![],
+            },
+        )
+        .unwrap();
+        let mut meta = Map::new();
+        attach(&mut meta, DEFAULT_META_KEY, &delivery).unwrap();
+        meta
+    }
 }
 
 impl Proxy {
@@ -137,20 +262,32 @@ fn git_repo(path: &Path, home: &Path) {
 
 struct Run {
     _tmp: tempfile::TempDir,
+    fixture: Fixture,
     gait_dir: PathBuf,
     repo: PathBuf,
+    gait_b: PathBuf,
+    repo_b: PathBuf,
     child: Child,
+    brain_pid: Option<i32>,
     stderr: PathBuf,
     proxy: Proxy,
 }
 
 impl Run {
     fn start() -> Self {
+        Self::start_with_b(None, None)
+    }
+
+    fn start_with_b(frames: Option<Vec<u8>>, frames_on_term: Option<Vec<u8>>) -> Self {
+        let use_mock_brain = frames.is_some() || frames_on_term.is_some();
         let tmp = tempfile::TempDir::new().unwrap();
+        let fixture = Fixture::new();
         let home = tmp.path().join("home");
         let gait_home = tmp.path().join("gait-home");
         let gait_dir = tmp.path().join("gait");
         let repo = tmp.path().join("repo");
+        let gait_b = tmp.path().join("gait_b");
+        let repo_b = tmp.path().join("repo_b");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&gait_home).unwrap();
         fs::create_dir_all(&gait_dir).unwrap();
@@ -158,11 +295,32 @@ impl Run {
         fs::set_permissions(&gait_dir, fs::Permissions::from_mode(0o700)).unwrap();
         git_repo(&gait_dir, &home);
         git_repo(&repo, &home);
+        git_repo(&gait_b, &home);
+        git_repo(&repo_b, &home);
         fs::write(
             repo.join(".gaitref"),
             format!("gaitdir: {}\n", gait_dir.display()),
         )
         .unwrap();
+        fs::write(
+            repo_b.join(".gaitref"),
+            format!("gaitdir: {}\n", gait_b.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&gait_b, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(gait_b.join("inferences/mock")).unwrap();
+        fs::write(
+            gait_b.join("inferences/mock/inference.textproto"),
+            "model: \"mock/model\"\ncompaction_threshold_tokens: 128000\n",
+        )
+        .unwrap();
+        fs::write(gait_b.join("gait.jsonc"), r#"{ "inference": "mock" }"#).unwrap();
+        if let Some(bytes) = frames {
+            fs::write(gait_b.join("mock_frames.bin"), bytes).unwrap();
+        }
+        if let Some(bytes) = frames_on_term {
+            fs::write(gait_b.join("mock_frames_on_term.bin"), bytes).unwrap();
+        }
         fs::create_dir_all(gait_dir.join("inferences/signin")).unwrap();
         fs::write(
             gait_dir.join("inferences/signin/inference.textproto"),
@@ -222,8 +380,17 @@ impl Run {
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .env_remove("GAIT_DIR")
             .env_remove("GAIT_IDENTITY_DIR")
-            .env_remove("GAIT_BRAIN_EXE")
             .env_remove("GAIT_PROCESS_EXE");
+        if use_mock_brain {
+            command.env("GAIT_BRAIN_EXE", env!("CARGO_BIN_EXE_mock_brain_acp"));
+        }
+        command
+            .env("GAIT_IDENTITY_DIR", fixture.agent.path())
+            .arg("--require-attestation")
+            .arg("--state-dir")
+            .arg(fixture.state.path())
+            .arg("--trusted-deliverer")
+            .arg(fixture.deliverer.id.to_string());
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -233,9 +400,13 @@ impl Run {
             .unwrap();
         Self {
             _tmp: tmp,
+            fixture,
             gait_dir,
             repo,
+            gait_b,
+            repo_b,
             child,
+            brain_pid: None,
             stderr,
             proxy,
         }
@@ -288,10 +459,58 @@ impl Run {
             "{context}"
         );
     }
+
+    fn finish_refresh(mut self, session_id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "gait-acp did not exit; stderr: {}",
+                fs::read_to_string(&self.stderr).unwrap_or_default()
+            );
+            thread::sleep(Duration::from_millis(100));
+        };
+        let path = gait_state::session::live::log_path(&self.gait_dir, session_id);
+        let events = read_events(&path).unwrap();
+        let log = fs::read_to_string(&path).unwrap();
+        let stderr = fs::read_to_string(&self.stderr).unwrap();
+        let context = format!("stderr:\n{stderr}\nlog:\n{log}");
+        assert_eq!(status.code(), Some(0), "{context}");
+        assert!(!log.contains("cancellationSignal"), "{context}");
+        assert!(!log.contains("runCancelled"), "{context}");
+        assert!(!log.contains("runFailed"), "{context}");
+        assert!(
+            events.iter().all(|event| match event.body.as_ref() {
+                Some(event::Body::Payload(payload)) => {
+                    !matches!(payload.kind, Some(payload::Kind::TurnResult(_)))
+                }
+                _ => true,
+            }),
+            "refreshing turn must not write a TurnResult: {context}"
+        );
+        assert_eq!(
+            gait_acp::last_turn::last_turn_over(&events, &["m1".to_string()]),
+            gait_acp::last_turn::LastTurn::Unserved(None),
+            "{context}"
+        );
+        assert_eq!(
+            self.proxy.connections.load(Ordering::SeqCst),
+            1,
+            "{context}"
+        );
+    }
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
+        if let Some(pid) = self.brain_pid {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
         if self.child.try_wait().unwrap().is_none() {
             unsafe {
                 libc::kill(-(self.child.id() as i32), libc::SIGKILL);
@@ -301,42 +520,176 @@ impl Drop for Run {
     }
 }
 
-fn start_a_sign_in_refresh(run: &mut Run) -> (String, ChildStdin) {
-    let mut stdin = run.child.stdin.take().unwrap();
+struct ClientIo {
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+}
+
+fn frame(signal: &Signal) -> Vec<u8> {
+    let body = signal.encode_to_vec();
+    let mut frame = vec![1u8];
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    frame
+}
+
+fn b_clarify_frames() -> Vec<u8> {
+    let item = gait_core::proto::gait::log::v1::ClarifyItem {
+        id: "c1".into(),
+        content: "which db?".into(),
+        why: "needed".into(),
+        kind: gait_core::proto::gait::log::v1::ClarifyKind::Is as i32,
+        options: vec![],
+    };
+    let clarify = gait_core::proto::events::clarify(&[item]);
+    let append = Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Append(Append {
+            event: Some(gait_core::proto::envelope::mint(
+                clarify,
+                None,
+                gait_core::proto::envelope::EventScope::Step {
+                    run: 0,
+                    turn: 0,
+                    step: 0,
+                },
+            )),
+        })),
+    };
+    let terminated = Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Terminated(Terminated {
+            turn: Some(gait_proto::gait::sandbox::v1::FinalizedTurn {
+                outcome: gait_proto::gait::sandbox::v1::FinalizedTurnOutcome::Clarify as i32,
+                message: "ok".into(),
+                ..Default::default()
+            }),
+            failed: false,
+        })),
+    };
+    [frame(&append), frame(&terminated)].concat()
+}
+
+fn b_cancelled_on_term_frames() -> Vec<u8> {
+    frame(&Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Terminated(Terminated {
+            turn: Some(gait_proto::gait::sandbox::v1::FinalizedTurn {
+                outcome: gait_proto::gait::sandbox::v1::FinalizedTurnOutcome::Cancelled as i32,
+                message: "cancelled".into(),
+                ..Default::default()
+            }),
+            failed: false,
+        })),
+    })
+}
+
+fn next_stdout_line(
+    lines: &Receiver<String>,
+    deadline: Instant,
+    waiting_for: &str,
+    stderr: &Path,
+) -> String {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "{waiting_for} did not arrive before the deadline; stderr: {}",
+                fs::read_to_string(stderr).unwrap_or_default()
+            );
+        }
+        match lines.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(line) => return line,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => panic!(
+                "stdout disconnected while waiting for {waiting_for}; stderr: {}",
+                fs::read_to_string(stderr).unwrap_or_default()
+            ),
+        }
+    }
+}
+
+fn start_client(run: &mut Run) -> ClientIo {
+    let stdin = run.child.stdin.take().unwrap();
     let stdout = run.child.stdout.take().unwrap();
-    let (line_tx, line_rx) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = line_tx.send(line);
+            let _ = tx.send(line);
         }
     });
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"protocolVersion":1,"clientCapabilities":{{}}}}}}"#).unwrap();
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"session/new","params":{{"cwd":"{}","mcpServers":[]}}}}"#, run.repo.display()).unwrap();
-    stdin.flush().unwrap();
+    let mut client = ClientIo { stdin, lines: rx };
+    writeln!(
+        client.stdin,
+        "{}",
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}}"#
+    )
+    .unwrap();
+    client.stdin.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    let session_id = loop {
-        assert!(
-            Instant::now() < deadline,
-            "session/new did not complete; stderr: {}",
-            fs::read_to_string(&run.stderr).unwrap_or_default()
-        );
-        let line = match line_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(line) => line,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                panic!(
-                    "ACP stdout closed before session/new completed; stderr: {}",
-                    fs::read_to_string(&run.stderr).unwrap_or_default()
-                );
-            }
-        };
-        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
-        if value.get("id") == Some(&serde_json::json!(1)) {
-            break value["result"]["sessionId"].as_str().unwrap().to_owned();
+    loop {
+        let line = next_stdout_line(&client.lines, deadline, "initialize", &run.stderr);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("id") == Some(&serde_json::json!(0)) {
+            break;
         }
-    };
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{{"sessionId":"{}","prompt":[{{"type":"text","text":"hi"}}]}}}}"#, session_id).unwrap();
-    stdin.flush().unwrap();
+    }
+    client
+}
+
+fn new_session(run: &Run, client: &mut ClientIo, id: i64, repo: &Path) -> String {
+    writeln!(
+        client.stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/new",
+            "params": {"cwd": repo, "mcpServers": []}
+        })
+    )
+    .unwrap();
+    client.stdin.flush().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let line = next_stdout_line(&client.lines, deadline, "session/new", &run.stderr);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if value.get("id") == Some(&serde_json::json!(id)) {
+            return value["result"]["sessionId"].as_str().unwrap().to_owned();
+        }
+    }
+}
+
+fn prompt(
+    run: &Run,
+    client: &mut ClientIo,
+    id: i64,
+    session: &str,
+    message_id: &str,
+    sequence: u64,
+) {
+    let meta = run
+        .fixture
+        .meta(&format!("d{message_id}"), sequence, message_id);
+    writeln!(
+        client.stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": "hi"}],
+                "_meta": meta,
+            }
+        })
+    )
+    .unwrap();
+    client.stdin.flush().unwrap();
+}
+
+fn start_a_sign_in_refresh(run: &mut Run, client: &mut ClientIo) -> String {
+    let session_id = new_session(run, client, 1, &run.repo);
+    prompt(run, client, 2, &session_id, "m1", 2);
     assert!(
         run.proxy
             .arrived
@@ -345,14 +698,51 @@ fn start_a_sign_in_refresh(run: &mut Run) -> (String, ChildStdin) {
         "refresh request did not arrive; stderr: {}",
         fs::read_to_string(&run.stderr).unwrap_or_default()
     );
-    (session_id, stdin)
+    session_id
+}
+
+fn wait_for_message(client: &ClientIo, method: &str, stderr: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let line = next_stdout_line(&client.lines, deadline, method, stderr);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value.get("method").and_then(Value::as_str) == Some(method) {
+            return;
+        }
+    }
+}
+
+fn assert_b_has_no_cancel(gait_b: &Path, session_b: &str) {
+    let path = gait_state::session::live::log_path(gait_b, session_b);
+    let log = fs::read_to_string(&path).unwrap();
+    let events = read_events(&path).unwrap();
+    for event in events {
+        let Some(event::Body::Payload(payload)) = event.body else {
+            continue;
+        };
+        match payload.kind {
+            Some(payload::Kind::CancellationSignal(_)) => {
+                panic!("B recorded a CancellationSignal: {log}");
+            }
+            Some(payload::Kind::TurnResult(result)) => {
+                assert!(
+                    !matches!(result.outcome, Some(turn_result::Outcome::Cancelled(_))),
+                    "B recorded a cancelled TurnResult: {log}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(!log.contains("cancellationSignal"), "{log}");
+    assert!(!log.contains("runCancelled"), "{log}");
 }
 
 #[test]
 #[serial]
 fn a_signal_during_a_sign_in_refresh_waits_for_it() {
     let mut run = Run::start();
-    let (session_id, stdin) = start_a_sign_in_refresh(&mut run);
+    let mut client = start_client(&mut run);
+    let session_id = start_a_sign_in_refresh(&mut run, &mut client);
     unsafe {
         libc::kill(run.child.id() as i32, libc::SIGTERM);
     }
@@ -363,15 +753,84 @@ fn a_signal_during_a_sign_in_refresh_waits_for_it() {
         fs::read_to_string(&run.stderr).unwrap_or_default()
     );
     run.proxy.release.send(()).unwrap();
-    drop(stdin);
-    run.finish(&session_id);
+    drop(client);
+    run.finish_refresh(&session_id);
+}
+
+#[test]
+#[serial]
+fn a_signal_cancels_no_turn_waiting_on_the_client() {
+    // Check that the second session's turn, waiting on the client, records no
+    // cancel while the refresh is settling.
+    let mut run = Run::start_with_b(Some(b_clarify_frames()), None);
+    let mut client = start_client(&mut run);
+    let session_b = new_session(&run, &mut client, 1, &run.repo_b);
+    prompt(&run, &mut client, 2, &session_b, "m2", 1);
+    wait_for_message(&client, "elicitation/create", &run.stderr);
+    let session_id = start_a_sign_in_refresh(&mut run, &mut client);
+    unsafe {
+        libc::kill(run.child.id() as i32, libc::SIGTERM);
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "gait-acp exited while the refresh request was in flight; stderr: {}",
+        fs::read_to_string(&run.stderr).unwrap_or_default()
+    );
+    run.proxy.release.send(()).unwrap();
+    drop(client);
+    let gait_b = run.gait_b.clone();
+    run.finish_refresh(&session_id);
+    assert_b_has_no_cancel(&gait_b, &session_b);
+}
+
+#[test]
+#[serial]
+fn a_signalled_brain_during_the_refresh_wait_records_no_cancel() {
+    // Check that the second session's turn, waiting on a signalled brain,
+    // records no cancel while the refresh is settling.
+    let mut run = Run::start_with_b(Some(Vec::new()), Some(b_cancelled_on_term_frames()));
+    let mut client = start_client(&mut run);
+    let session_b = new_session(&run, &mut client, 1, &run.repo_b);
+    prompt(&run, &mut client, 2, &session_b, "m2", 1);
+    let pid_path = run.gait_b.join("mock_pid");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pid_path.exists() {
+        assert!(Instant::now() < deadline, "mock brain did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let brain_pid: i32 = fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    run.brain_pid = Some(brain_pid);
+    let session_id = start_a_sign_in_refresh(&mut run, &mut client);
+    unsafe {
+        libc::kill(run.child.id() as i32, libc::SIGTERM);
+        thread::sleep(Duration::from_millis(300));
+        libc::kill(brain_pid, libc::SIGTERM);
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "gait-acp exited while the refresh request was in flight; stderr: {}",
+        fs::read_to_string(&run.stderr).unwrap_or_default()
+    );
+    run.proxy.release.send(()).unwrap();
+    drop(client);
+    let gait_b = run.gait_b.clone();
+    run.finish_refresh(&session_id);
+    assert_b_has_no_cancel(&gait_b, &session_b);
 }
 
 #[test]
 #[serial]
 fn the_settle_limit_does_not_drop_a_sign_in_refresh() {
     let mut run = Run::start();
-    let (session_id, mut stdin) = start_a_sign_in_refresh(&mut run);
+    let mut client = start_client(&mut run);
+    let session_id = start_a_sign_in_refresh(&mut run, &mut client);
+    let mut stdin = client.stdin;
     writeln!(
         stdin,
         r#"{{"jsonrpc":"2.0","id":3,"method":"session/close","params":{{"sessionId":"{}"}}}}"#,
@@ -389,6 +848,11 @@ fn the_settle_limit_does_not_drop_a_sign_in_refresh() {
         "gait-acp exited at its settle limit while the refresh request was in flight"
     );
     run.proxy.release.send(()).unwrap();
+    let released = Instant::now();
     drop(stdin);
     run.finish(&session_id);
+    assert!(
+        released.elapsed() < Duration::from_secs(5),
+        "gait-acp did not exit within five seconds of releasing the refresh proxy"
+    );
 }
