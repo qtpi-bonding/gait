@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", feature = "full"))]
 
 use std::collections::HashMap;
 use std::fs;
