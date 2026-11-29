@@ -122,16 +122,17 @@ pub fn load_session(
     ) {
         return responder.respond_with_error(error::acp_error(&e, error::LOAD_SESSION));
     }
-    let gait_dir = match persisted_session_for_cwd(&sid, &req.cwd) {
-        Ok(dir) => dir,
-        Err(e) => return responder.respond_with_error(error::acp_error(&e, error::LOAD_SESSION)),
-    };
+    // Check before lookup so removal cannot finish between lookup and this guard.
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
             &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
             error::LOAD_SESSION,
         ));
     }
+    let gait_dir = match persisted_session_for_cwd(&sid, &req.cwd) {
+        Ok(dir) => dir,
+        Err(e) => return responder.respond_with_error(error::acp_error(&e, error::LOAD_SESSION)),
+    };
     let events = match gait_state::session::log::read_events(&gait_state::session::live::log_path(
         &gait_dir, &sid,
     )) {
@@ -182,16 +183,16 @@ pub fn resume_session(
     ) {
         return responder.respond_with_error(error::acp_error(&e, error::RESUME_SESSION));
     }
-    let gait_dir = match persisted_session_for_cwd(&sid, &req.cwd) {
-        Ok(dir) => dir,
-        Err(e) => return responder.respond_with_error(error::acp_error(&e, error::RESUME_SESSION)),
-    };
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
             &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
             error::RESUME_SESSION,
         ));
     }
+    let gait_dir = match persisted_session_for_cwd(&sid, &req.cwd) {
+        Ok(dir) => dir,
+        Err(e) => return responder.respond_with_error(error::acp_error(&e, error::RESUME_SESSION)),
+    };
     let events = match gait_state::session::log::read_events(&gait_state::session::live::log_path(
         &gait_dir, &sid,
     )) {
@@ -279,19 +280,18 @@ pub fn close_session(
     responder: Responder<CloseSessionResponse>,
 ) -> Result<(), agent_client_protocol::Error> {
     let sid = req.session_id.0.to_string();
-    let Some(gait_dir) = gait_dir_for_session(map, &sid) else {
-        return responder.respond_with_error(error::acp_error(
-            &coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())),
-            error::CLOSE_SESSION,
-        ));
-    };
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
             &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
             error::CLOSE_SESSION,
         ));
     }
-
+    let Some(gait_dir) = gait_dir_for_session(map, &sid) else {
+        return responder.respond_with_error(error::acp_error(
+            &coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())),
+            error::CLOSE_SESSION,
+        ));
+    };
     let span = tracing::Span::current();
     let callback_sid = sid.clone();
     map.remove_then(
@@ -339,19 +339,18 @@ pub fn delete_session(
     responder: Responder<DeleteSessionResponse>,
 ) -> Result<(), agent_client_protocol::Error> {
     let sid = req.session_id.0.to_string();
-    let Some(gait_dir) = gait_dir_for_session(map, &sid) else {
-        return responder.respond_with_error(error::acp_error(
-            &coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())),
-            error::DELETE_SESSION,
-        ));
-    };
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
             &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
             error::DELETE_SESSION,
         ));
     }
-
+    let Some(gait_dir) = gait_dir_for_session(map, &sid) else {
+        return responder.respond_with_error(error::acp_error(
+            &coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())),
+            error::DELETE_SESSION,
+        ));
+    };
     let span = tracing::Span::current();
     let callback_sid = sid.clone();
     map.remove_then(
