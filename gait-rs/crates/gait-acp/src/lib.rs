@@ -39,9 +39,13 @@ pub async fn run_with_attestation(
     let map = SessionMap::new();
     // Settle stop and deferred close/delete threads even if this future is dropped.
     let _settle = map.settle_on_drop();
-    let result = handlers::build_agent_with_attestation(map.clone(), require_attestation, attestor)
-        .connect_to(agent_client_protocol::Stdio::new())
-        .await;
+    let connection =
+        handlers::build_agent_with_attestation(map.clone(), require_attestation, attestor)
+            .connect_to(agent_client_protocol::Stdio::new());
+    tokio::pin!(connection);
+    // Locals drop in reverse order: hold first, then connection, then settle.
+    let _hold_refreshes = map.hold_refreshes_on_drop();
+    let result = (&mut connection).await;
     // Connection closed (editor disconnected): reap every in-flight turn so no
     // thread or sealed brain outlives the connection (design §4a).
     map.drain();

@@ -58,11 +58,24 @@ pub struct SettleOnDrop {
 
 impl Drop for SettleOnDrop {
     fn drop(&mut self) {
-        if self.refreshes.close() {
-            self.map.stop_live_turns();
+        if self.refreshes.close_and_hold() {
             self.refreshes.wait_drained();
         }
         self.map.settle(self.limit);
+    }
+}
+
+/// Holds the process refresh gate while the connection is being dropped.
+/// This must happen before the connection is dropped, or a turn that loses its
+/// connection could record a cancel instead of being redelivered.
+#[must_use]
+pub struct HoldRefreshesOnDrop {
+    refreshes: Arc<gait_auth::refresh_gate::RefreshGate>,
+}
+
+impl Drop for HoldRefreshesOnDrop {
+    fn drop(&mut self) {
+        self.refreshes.close_and_hold();
     }
 }
 
@@ -96,24 +109,18 @@ impl SessionMap {
         }
     }
 
-    /// A refresh may have rotated the server token, so exit waits for it to be
-    /// saved or to fail. Live turns stop first so none starts a brain or tool
-    /// during that wait; with no refresh in flight nothing changes.
-    fn stop_live_turns(&self) {
-        let pending = {
-            let mut sessions = self.0.lock().unwrap();
-            sessions
-                .values_mut()
-                .map(|entry| (entry.cascade.clone(), entry.join.take()))
-                .collect::<Vec<_>>()
-        };
+    /// Hold refreshes before the connection is dropped. Otherwise a turn that
+    /// loses its connection could record a cancel. This guard deliberately does
+    /// not wait, leaving that to `SettleOnDrop` after the connection is gone.
+    pub fn hold_refreshes_on_drop(&self) -> HoldRefreshesOnDrop {
+        self.hold_refreshes_guard(gait_auth::refresh_gate::RefreshGate::process())
+    }
 
-        for (cascade, join) in pending {
-            if let Some(stop) = cascade.and_then(|cascade| cascade.kill_in_background()) {
-                self.track(Some(stop));
-            }
-            self.track(join);
-        }
+    fn hold_refreshes_guard(
+        &self,
+        refreshes: Arc<gait_auth::refresh_gate::RefreshGate>,
+    ) -> HoldRefreshesOnDrop {
+        HoldRefreshesOnDrop { refreshes }
     }
 
     fn settle(&self, limit: Duration) {
@@ -1223,6 +1230,8 @@ mod tests {
         let thread_runtime = runtime.clone();
         let thread_auth = auth;
         let thread_path = auth_path.clone();
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_returned = returned.clone();
         let turn = std::thread::spawn(move || {
             let store = gait_state::auth_store::FileCredentialStore::new(thread_path);
             thread_runtime.block_on(async move {
@@ -1231,6 +1240,7 @@ mod tests {
                     .await
                     .unwrap();
             });
+            thread_returned.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         map.set_turn_thread("session", turn);
 
@@ -1248,7 +1258,115 @@ mod tests {
         let auth_json = std::fs::read_to_string(auth_path).unwrap();
         assert!(auth_json.contains("new-refresh"));
         assert!(!auth_json.contains("old-refresh"));
-        assert!(map.0.lock().unwrap().get("session").unwrap().join.is_none());
+        assert!(!returned.load(std::sync::atomic::Ordering::SeqCst));
+        let sessions = map.0.lock().unwrap();
+        let entry = sessions.get("session").unwrap();
+        assert!(entry.join.as_ref().is_some_and(|join| !join.is_finished()));
+        assert!(!entry.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn the_hold_guard_holds_a_refresh_in_flight_without_waiting() {
+        use gait_auth::{AuthContext, AuthMethod};
+
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let server = runtime.block_on(gait_auth::testing::StubServer::new());
+        server.respond_after(
+            "/token",
+            Duration::from_millis(600),
+            200,
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        );
+        let endpoints = gait_auth::signin::Endpoints {
+            authorize: format!("{}/authorize", server.base_url()),
+            token: format!("{}/token", server.base_url()),
+            revoke: format!("{}/revoke", server.base_url()),
+        };
+        let gate = Arc::new(gait_auth::refresh_gate::RefreshGate::default());
+        let auth = gait_auth::signin::ChatGptSignIn::for_tests(endpoints, Arc::new(|| 100))
+            .with_refresh_gate(gate.clone());
+        let temp = tempfile::TempDir::new().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            temp.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let auth_path = temp.path().join("auth.json");
+        let credential = gait_auth::SubscriptionCredential {
+            provider_id: "openai-signin".into(),
+            method_id: "chatgpt-signin".into(),
+            version: 1,
+            expires_at_unix_s: Some(2000),
+            account_label: Some("test@example.com".into()),
+            secret: serde_json::json!({
+                "client_id": "oaiapp_test",
+                "host_id": "urn:uuid:test",
+                "subject": "subject",
+                "tokens": {
+                    "access_token": "old-access",
+                    "refresh_token": "old-refresh",
+                    "id_token": "old-id",
+                    "scopes": ["chatgpt.tokens.use.direct"],
+                    "expires_at_unix_s": 2000,
+                    "earliest_refresh_at_unix_s": null
+                }
+            }),
+        };
+        gait_state::auth::write_subscription_credential_to(
+            &auth_path,
+            "openai-signin",
+            &credential,
+        )
+        .unwrap();
+
+        let thread_runtime = runtime.clone();
+        let thread_path = auth_path.clone();
+        let returned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_returned = returned.clone();
+        std::thread::spawn(move || {
+            let store = gait_state::auth_store::FileCredentialStore::new(thread_path);
+            thread_runtime.block_on(async move {
+                auth.ensure_fresh("openai-signin", &AuthContext { store: &store })
+                    .await
+                    .unwrap();
+            });
+            thread_returned.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server
+            .requests()
+            .iter()
+            .any(|request| request.path == "/token")
+        {
+            assert!(Instant::now() < deadline, "refresh request did not arrive");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let map = SessionMap::new();
+        let started = Instant::now();
+        drop(map.hold_refreshes_guard(gate.clone()));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "holding the refresh waited for the token request"
+        );
+        assert!(gate.is_holding());
+        let auth_json = std::fs::read_to_string(&auth_path).unwrap();
+        assert!(auth_json.contains("old-refresh"));
+        assert!(!auth_json.contains("new-refresh"));
+
+        gate.wait_drained();
+        let auth_json = std::fs::read_to_string(&auth_path).unwrap();
+        assert!(auth_json.contains("new-refresh"));
+        assert!(!auth_json.contains("old-refresh"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!returned.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

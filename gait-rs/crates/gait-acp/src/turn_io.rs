@@ -595,6 +595,11 @@ async fn client_request<T>(
         span.record("error.code", failure.code());
         span.record("error.class", failure.class().as_str());
     }
+    if result.is_err() && gait_auth::refresh_gate::RefreshGate::process().is_holding() {
+        // The connection is gone because the host is exiting; the turn behind
+        // this request is held, so the failure cancels nothing and it is retried.
+        std::future::pending::<()>().await;
+    }
     result
 }
 
