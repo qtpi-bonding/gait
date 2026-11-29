@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 struct ErrorSpy {
     inner: MockDriver,
     errors: Rc<RefCell<Vec<anyhow::Error>>>,
+    continue_on_error: bool,
 }
 
 #[async_trait::async_trait(?Send)]
@@ -29,7 +30,11 @@ impl TurnDriver for ErrorSpy {
     fn on_turn_error(&mut self, sink: &mut dyn TurnSink, e: anyhow::Error) -> ControlFlow<()> {
         sink.diagnostic(Diag::Error, &format!("{e}"));
         self.errors.borrow_mut().push(e);
-        ControlFlow::Break(())
+        if self.continue_on_error {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
     }
 }
 
@@ -78,6 +83,7 @@ async fn run_with_gait_jsonc(
             gait_bin: std::path::PathBuf::from("/nonexistent/gait-brain-does-not-exist"),
         },
         errors: errors.clone(),
+        continue_on_error: false,
     };
     let cascade = CascadeKillHandle::new();
     gait_core::embed::run_loop(
@@ -139,7 +145,7 @@ async fn a_turn_with_a_broken_gait_jsonc_is_refused_before_anything_happens() {
         tmp.path(),
         &[append_assistant("done"), terminated_ok("done")],
     );
-    std::fs::write(tmp.path().join("gait.jsonc"), b"{}").unwrap();
+    std::fs::write(tmp.path().join("gait.jsonc"), b"{ \"inference\": ").unwrap();
     let calls = Calls::default();
     let session = std::sync::Arc::new(gait_core::embed::Session {
         id: "cfg-ok".into(),
@@ -148,15 +154,48 @@ async fn a_turn_with_a_broken_gait_jsonc_is_refused_before_anything_happens() {
         assigned_by: None,
         repos: mock_repos(&calls),
     });
-    let durable = Arc::new(Mutex::new(false));
     let mut sink = RecordingSink::default();
-    let mut driver = MockDriver {
+    struct RepairInput {
+        gait_dir: std::path::PathBuf,
+        count: usize,
+        durable: Arc<Mutex<bool>>,
+    }
+    #[async_trait::async_trait(?Send)]
+    impl gait_core::port::input::TurnSource for RepairInput {
+        async fn next(&mut self) -> Option<TurnStart> {
+            if self.count == 2 {
+                return None;
+            }
+            if self.count == 1 {
+                std::fs::write(self.gait_dir.join("gait.jsonc"), b"{}").unwrap();
+            }
+            self.count += 1;
+            let durable = self.durable.clone();
+            Some(TurnStart::Input {
+                bodies: vec![(gait_core::proto::events::user_text("hello".into()), None).into()],
+                on_durable: Some(Box::new(move || {
+                    *durable.lock().unwrap() = true;
+                    Ok(())
+                })),
+            })
+        }
+    }
+    let errors = Rc::new(RefCell::new(Vec::new()));
+    let durable = Arc::new(Mutex::new(false));
+    let driver = MockDriver {
         codebase: tmp.path().to_path_buf(),
         gait_bin: std::path::PathBuf::from(env!("CARGO_BIN_EXE_mock_brain")),
     };
+    let mut driver = ErrorSpy {
+        inner: driver,
+        errors: errors.clone(),
+        continue_on_error: true,
+    };
     let cascade = CascadeKillHandle::new();
     gait_core::embed::run_loop(
-        OneInput {
+        RepairInput {
+            gait_dir: tmp.path().to_path_buf(),
+            count: 0,
             durable: durable.clone(),
         },
         &mut sink,
@@ -177,4 +216,10 @@ async fn a_turn_with_a_broken_gait_jsonc_is_refused_before_anything_happens() {
         *durable.lock().unwrap(),
         "valid config: on_durable must run"
     );
+    assert_eq!(
+        errors.borrow().len(),
+        1,
+        "same session: expected one refusal"
+    );
+    assert_eq!(sink.results.len(), 1, "same session: valid turn must run");
 }

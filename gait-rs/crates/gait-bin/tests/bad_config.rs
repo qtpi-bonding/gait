@@ -36,21 +36,25 @@ impl Fixture {
         fs::create_dir_all(&gd).unwrap();
         let code = gd.join("codebase");
         fs::create_dir_all(&code).unwrap();
-        run_simple(Command::new("git").args(["init", "-q"]).current_dir(&code));
-        run_simple(
-            Command::new("git")
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@example.invalid",
-                    "commit",
-                    "--allow-empty",
-                    "-qm",
-                    "init",
-                ])
-                .current_dir(&code),
-        );
+        let mut git_init = Command::new("git");
+        git_init.args(["init", "-q"]).current_dir(&code);
+        setup_env(&mut git_init, &home);
+        run_simple(&mut git_init);
+        let mut git_commit = Command::new("git");
+        git_commit
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "init",
+            ])
+            .current_dir(&code);
+        setup_env(&mut git_commit, &home);
+        run_simple(&mut git_commit);
 
         let model = FakeModel::start(HashMap::from([((Role::Parent, 0), Reply::Text("done"))]));
         let now = SystemTime::now()
@@ -66,8 +70,9 @@ impl Fixture {
             model,
             identity,
         };
-        f.command(["--gait-dir", f.gd.to_str().unwrap(), "init"]);
-        f.command([
+        let output = f.command(["--gait-dir", f.gd.to_str().unwrap(), "init"]);
+        assert_eq!(output.code, 0, "setup init failed: {}", output.text);
+        let output = f.command([
             "--gait-dir",
             f.gd.to_str().unwrap(),
             "inference",
@@ -79,6 +84,11 @@ impl Fixture {
             "--compaction-threshold-tokens",
             "100000",
         ]);
+        assert_eq!(
+            output.code, 0,
+            "setup inference add failed: {}",
+            output.text
+        );
         fs::create_dir_all(f.gd.join("workflows")).unwrap();
         fs::write(f.gd.join("workflows/cfg.js"),
             "await gait.wf.config({ name: \"cfg\" });\nawait gait.wf.turn({ id: \"t\", prompt: \"PARENT-PROMPT\", model: \"fake\" });\n").unwrap();
@@ -92,6 +102,8 @@ impl Fixture {
         c.args(args)
             .current_dir(&self.code)
             .env("HOME", &self.home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env(
                 "OLLAMA_BASE_URL",
                 format!("http://127.0.0.1:{}/v1", self.model.port),
@@ -101,6 +113,19 @@ impl Fixture {
             .env_remove("GAIT_HOME")
             .env_remove("GAIT_BRAIN_EXE")
             .env_remove("GAIT_PROCESS_EXE")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .stdin(Stdio::null())
             .stdout(Stdio::from(File::create(&out).unwrap()))
             .stderr(Stdio::from(File::create(&err).unwrap()))
@@ -128,12 +153,33 @@ impl Fixture {
     }
 }
 
+fn setup_env(c: &mut Command, home: &Path) {
+    c.env("HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_STATE_HOME");
+}
+
 fn run_simple(c: &mut Command) {
     c.process_group(0);
+    c.stderr(Stdio::piped());
     let mut child = c.spawn().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if child.try_wait().unwrap().is_some() {
+        if let Some(status) = child.try_wait().unwrap() {
+            if !status.success() {
+                let mut stderr = stderr;
+                let mut text = String::new();
+                use std::io::Read;
+                let _ = stderr.read_to_string(&mut text);
+                panic!("setup child failed: {status}; stderr: {text}");
+            }
             return;
         }
         if Instant::now() >= deadline {

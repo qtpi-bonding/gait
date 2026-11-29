@@ -110,6 +110,7 @@ impl Run {
         fs::create_dir_all(gait.join("inferences/fake")).unwrap();
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        git_repo(&gait, &home);
         git2::Repository::init(&repo).unwrap();
         fs::write(
             repo.join(".gaitref"),
@@ -191,7 +192,7 @@ impl Run {
     }
 
     fn response(&self, id: u64) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             match self.lines.recv_timeout(Duration::from_millis(100)) {
                 Ok(line) => {
@@ -223,6 +224,35 @@ impl Run {
             .unwrap_or_else(|| panic!("session/new failed: {response}"))
             .to_owned()
     }
+}
+
+fn git_repo(path: &Path, home: &Path) {
+    fs::create_dir_all(path).unwrap();
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(path)
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git command failed: {args:?}");
+    };
+    run(&["init", "-q"]);
+    run(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "init",
+    ]);
 }
 
 fn write_good(gait: &Path) {
@@ -283,6 +313,9 @@ fn exercise(invalid: &[u8], prompt: &str) {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(model.count(), 1);
+    let log = logs(&run.gait);
+    assert!(log.contains("turnStart"));
+    assert!(log.contains("repair-and-go"));
 }
 
 #[test]
