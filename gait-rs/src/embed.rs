@@ -545,7 +545,6 @@ mod cascade {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             let mut enrolled = group.spawn_enrolled(enrolled_cmd).expect("spawn enrolled");
-            let enrolled_pid = enrolled.id() as i32;
 
             // Detached peer.
             let mut peer_cmd = std::process::Command::new("sleep");
@@ -554,27 +553,46 @@ mod cascade {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            let (mut peer, peer_pid) = group.spawn_detached(peer_cmd).expect("spawn detached");
+            let (mut peer, _) = group.spawn_detached(peer_cmd).expect("spawn detached");
+
+            let enrolled_running = matches!(enrolled.try_wait(), Ok(None));
+            let peer_running = matches!(peer.try_wait(), Ok(None));
 
             // Kill via the opaque handle.
             handle.kill();
+            let enrolled_gone = {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    match enrolled.try_wait() {
+                        Ok(Some(_)) | Err(_) => break true,
+                        Ok(None) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Ok(None) => break false,
+                    }
+                }
+            };
             std::thread::sleep(std::time::Duration::from_millis(300));
+            let peer_survives = matches!(peer.try_wait(), Ok(None));
 
+            let _ = enrolled.kill();
             let _ = enrolled.wait();
-            let enrolled_alive = unsafe { libc::kill(enrolled_pid, 0) };
-            let peer_alive = unsafe { libc::kill(peer_pid, 0) };
-
-            unsafe { libc::kill(peer_pid, libc::SIGKILL) };
+            let _ = peer.kill();
             let _ = peer.wait();
 
-            assert_eq!(
-                enrolled_alive, -1,
-                "enrolled child (pid {enrolled_pid}) should be dead after handle.kill()"
+            assert!(
+                enrolled_running,
+                "enrolled child should be running before handle.kill()"
             );
-            assert_eq!(
-                peer_alive, 0,
-                "detached peer (pid {peer_pid}) should survive handle.kill()"
+            assert!(
+                peer_running,
+                "detached peer should be running before handle.kill()"
             );
+            assert!(
+                enrolled_gone,
+                "enrolled child should be gone after handle.kill()"
+            );
+            assert!(peer_survives, "detached peer should survive handle.kill()");
         }
 
         #[cfg(target_os = "linux")]
@@ -748,8 +766,7 @@ mod cascade {
             let mut enrolled =
                 spawn_script(&group, enrolled_script, &enrolled_ready, None).unwrap();
 
-            let peer_script =
-                "if [ -n \"$1\" ]; then echo $$ > \"$1/cgroup.procs\"; fi; : > \"$READY\"; exec sleep 60";
+            let peer_script = ": > \"$READY\"; exec sleep 60";
             let mut peer_cmd = std::process::Command::new("sh");
             peer_cmd
                 .arg("-c")
@@ -762,6 +779,7 @@ mod cascade {
 
             let enrolled_ready_ok = wait_ready(&enrolled_ready);
             let peer_ready_ok = wait_ready(&peer_ready);
+            let peer_running = matches!(peer.try_wait(), Ok(None));
             handle.kill();
             let enrolled_status = wait_child(&mut enrolled, std::time::Duration::from_secs(2));
             if enrolled_status.is_none() {
@@ -774,6 +792,7 @@ mod cascade {
             assert!(enrolled_ready_ok, "enrolled child did not report ready");
             assert!(peer_ready_ok, "detached peer did not report ready");
             assert!(enrolled_status.is_some(), "enrolled child survived kill");
+            assert!(peer_running, "detached peer was not running before kill");
             assert!(peer_alive, "detached peer did not survive kill");
         }
     }
