@@ -15,7 +15,7 @@ struct ShellParams {
     reason: String,
     /// Working directory for this call only (relative to the codebase root).
     cwd: Option<String>,
-    /// Run as a background process that outlives this turn; returns immediately.
+    /// Run as a background process; returns immediately. On Linux it may be stopped when this turn ends.
     /// Output goes to a per-session log file.
     #[serde(default)]
     detached: bool,
