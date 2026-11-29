@@ -159,7 +159,7 @@ pub async fn run_brain(config: BrainConfig, gait_dir: PathBuf, codebase_path: Pa
         use tokio::signal::unix::{signal, SignalKind};
         if let Ok(mut interrupt) = signal(SignalKind::interrupt()) {
             let interrupt_cancel = cancel.clone();
-            tokio::spawn(async move {
+            tokio::spawn(crate::trace::in_current_span(async move {
                 interrupt.recv().await;
                 interrupt_cancel.cancel();
                 wait_interrupt_grace(
@@ -172,7 +172,7 @@ pub async fn run_brain(config: BrainConfig, gait_dir: PathBuf, codebase_path: Pa
                 )
                 .await;
                 std::process::exit(130);
-            });
+            }));
         }
     }
     // ── Apply brain seal ──────────────────────────────────────────────────────

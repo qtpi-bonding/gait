@@ -249,17 +249,17 @@ async fn finish_unless_stopped<T: Send + 'static>(
         return Ok(Some(work.await));
     };
 
-    let mut task = tokio::spawn(work);
+    let mut task = tokio::spawn(crate::trace::in_current_span(work));
     loop {
         if stop_requested(Some(signal_slot)) {
             return match tokio::time::timeout(grace, &mut task).await {
-                Ok(result) => Ok(Some(result.map_err(|error| anyhow::anyhow!(error))?)),
+                Ok(result) => Ok(Some(result?)),
                 Err(_) => Ok(None),
             };
         }
         tokio::select! {
             result = &mut task => {
-                return Ok(Some(result.map_err(|error| anyhow::anyhow!(error))?));
+                return Ok(Some(result?));
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
         }

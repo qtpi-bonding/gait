@@ -104,7 +104,10 @@ impl SessionMap {
                 return;
             }
             if Instant::now() >= deadline {
-                tracing::warn!(threads = pending.len(), "session map settle limit reached");
+                tracing::warn!(
+                    thread_count = pending.len(),
+                    "session map settle limit reached"
+                );
                 return;
             }
             std::thread::sleep(Duration::from_millis(20));

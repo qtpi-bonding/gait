@@ -226,6 +226,15 @@ pub(crate) async fn within<F: Future>(span: Span, fut: F) -> F::Output {
     }
 }
 
+/// Runs `fut` in the caller's current span, captured immediately.
+pub(crate) fn in_current_span<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    #[cfg(feature = "telemetry")]
+    let span = tracing::Span::current();
+    #[cfg(not(feature = "telemetry"))]
+    let span = Span;
+    within(span, fut)
+}
+
 /// Stamps a process's start record with the carrier of the turn starting it.
 pub(crate) fn with_start_carrier(
     #[allow(unused_mut)] mut start: crate::proto::gait::log::v1::ProcessStart,

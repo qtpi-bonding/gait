@@ -318,7 +318,7 @@ fn finish_close(gait_dir: &Path, sid: &str) -> anyhow::Result<()> {
         Ok(plan) => plan,
         Err(why) => {
             return Err(coded_error::into_anyhow(PromptError::CannotClose {
-                sid: sid.to_string(),
+                sid: sid.to_owned(),
                 why,
             }));
         }
@@ -378,7 +378,7 @@ fn finish_delete(gait_dir: &Path, sid: &str) -> anyhow::Result<()> {
         Ok(plan) => plan,
         Err(why) => {
             return Err(coded_error::into_anyhow(PromptError::CannotDelete {
-                sid: sid.to_string(),
+                sid: sid.to_owned(),
                 why,
             }));
         }
