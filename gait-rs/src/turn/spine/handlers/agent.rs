@@ -49,15 +49,22 @@ pub(crate) fn parse_spawn_args(impulse: &Impulse) -> SpawnAgentArgs {
 
 /// Launch a child `gait run` process from the spine.
 ///
-/// Returns `Some(child)` for an enrolled subagent (retained for wait), or
-/// `None` for a breakaway peer (detached into its own process group/cgroup).
+/// Returns `Some((child, group))` for an enrolled subagent, retaining its group
+/// until the child is reaped, or `None` for a breakaway peer.
 pub(crate) fn launch_child(
     ctx: &TurnCtx,
     session_id: &str,
     detached: bool,
     inference: Option<String>,
-) -> anyhow::Result<Option<std::process::Child>> {
-    let cascade_group = if detached { None } else { ctx.group.handle() };
+) -> anyhow::Result<Option<(std::process::Child, crate::process::SubagentGroup)>> {
+    let subagent_group = if detached {
+        None
+    } else {
+        Some(ctx.group.subagent_group()?)
+    };
+    let cascade_group = subagent_group
+        .as_ref()
+        .and_then(|group| group.handle().map(str::to_owned));
     if !detached && cascade_group.is_none() {
         #[allow(clippy::print_stderr)]
         // tracked debt: sealed-brain stderr bypasses the Nerve/event channel — see docs/superpowers/plans/2026-07-05-repl-stderr-race-fix.md
@@ -130,7 +137,9 @@ pub(crate) fn launch_child(
             ),
         );
         ctx.diag.debug(&rec.to_json_line());
-        result.map(Some).map_err(Into::into)
+        result
+            .map(|child| Some((child, subagent_group.expect("blocking child group"))))
+            .map_err(Into::into)
     }
 }
 
@@ -227,18 +236,26 @@ pub(crate) async fn handle_spawn_agent(args: SpawnAgentArgs, ctx: TurnCtx) -> Fe
     // Blocking subagent: wait for the child process to exit, then read its result.
     let tx_path = crate::session::live::log_path(&ctx.gait_dir, &new_id);
 
-    let Some(mut child) = (match launch_child(&ctx, &new_id, false, args.inference) {
-        Ok(child) => child,
-        Err(e) => return error_feedback(&format!("spawn_agent: failed to launch subagent: {e}")),
-    }) else {
+    let Some((mut child, subagent_group)) =
+        (match launch_child(&ctx, &new_id, false, args.inference) {
+            Ok(child) => child,
+            Err(e) => {
+                return error_feedback(&format!("spawn_agent: failed to launch subagent: {e}"))
+            }
+        })
+    else {
         return error_feedback("spawn_agent: failed to launch subagent");
     };
 
-    // Await child exit without blocking a tokio worker thread.
-    let status = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .ok() // JoinError → None
-        .and_then(|r| r.ok()); // io::Error → None
+    // Drop the group only after reaping; cleanup stays off runtime workers.
+    let status = tokio::task::spawn_blocking(move || {
+        let status = child.wait();
+        drop(subagent_group);
+        status
+    })
+    .await
+    .ok() // JoinError → None
+    .and_then(|r| r.ok()); // io::Error → None
 
     let rec = crate::diagnostic::DiagRecord::lifecycle(
         &ctx.session_id,
@@ -729,6 +746,80 @@ mod tests {
             peer_alive, 0,
             "breakaway peer (pid {peer_pid}) should survive kill_all"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blocking_launch_passes_one_cascade_group_flag_naming_a_subagent_group() {
+        use crate::process::establish;
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempfile::TempDir::new().unwrap();
+        let group = establish(None);
+        let parent_handle = group.handle();
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!(
+                "containment mode: {}",
+                if parent_handle.is_some() {
+                    "cgroup"
+                } else {
+                    "process-group"
+                }
+            );
+        }
+
+        let argv_path = ws.path().join("argv");
+        let exe = ws.path().join("child.sh");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                argv_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctx = TurnCtx {
+            gait_dir: ws.path().to_path_buf(),
+            codebase: ws.path().to_path_buf(),
+            session_id: "parent".to_string(),
+            repos: crate::git::Repos::production(),
+            exe,
+            group,
+            sandbox_on: false,
+            diag: crate::turn::DiagnosticSink::new(ws.path(), "parent"),
+            identity: None,
+        };
+
+        let Some((mut child, subagent_group)) =
+            launch_child(&ctx, "child-session", false, None).unwrap()
+        else {
+            panic!("blocking launch must return a child");
+        };
+        child.wait().unwrap();
+        let argv = std::fs::read_to_string(&argv_path).unwrap();
+        let args: Vec<&str> = argv.lines().collect();
+        let cascade_positions: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(index, arg)| (*arg == "--cascade-group").then_some(index))
+            .collect();
+
+        if let Some(parent) = parent_handle {
+            assert_eq!(cascade_positions.len(), 1);
+            let value = args[cascade_positions[0] + 1];
+            assert!(value.starts_with(&parent));
+            assert!(value.contains("/subagent-"));
+            let group_dir = std::path::PathBuf::from(value);
+            assert!(group_dir.is_dir(), "subagent group must live until drop");
+            drop(subagent_group);
+            assert!(!group_dir.exists(), "subagent group must be cleaned up");
+        } else {
+            assert!(cascade_positions.is_empty());
+            drop(subagent_group);
+        }
     }
 
     // ── build_subagent_feedback integration tests ────────────────────────────
