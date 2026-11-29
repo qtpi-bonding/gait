@@ -20,6 +20,10 @@ struct FakeModel {
 
 impl FakeModel {
     fn start() -> Self {
+        Self::start_with_tool(false)
+    }
+
+    fn start_with_tool(tool_call: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let requests = Arc::new(Mutex::new(0));
@@ -28,7 +32,7 @@ impl FakeModel {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
                 let seen = Arc::clone(&seen);
-                thread::spawn(move || answer(stream, seen));
+                thread::spawn(move || answer(stream, seen, tool_call));
             }
         });
         Self { port, requests }
@@ -39,7 +43,7 @@ impl FakeModel {
     }
 }
 
-fn answer(mut stream: TcpStream, requests: Requests) {
+fn answer(mut stream: TcpStream, requests: Requests, tool_call: bool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut bytes = Vec::new();
     let mut buf = [0u8; 4096];
@@ -71,8 +75,17 @@ fn answer(mut stream: TcpStream, requests: Requests) {
     }
     let _: Value = serde_json::from_slice(&bytes[end..end + length]).unwrap();
     *requests.lock().unwrap() += 1;
-    let chunk = json!({"id":"fake","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"fake final"},"finish_reason":null}]});
-    let done = json!({"id":"fake","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    let (chunk, done) = if tool_call {
+        (
+            json!({"id":"fake","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_old","type":"function","function":{"name":"shell","arguments":"{\"command\":\"echo old\"}"}}]},"finish_reason":null}]}),
+            json!({"id":"fake","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        )
+    } else {
+        (
+            json!({"id":"fake","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"fake final"},"finish_reason":null}]}),
+            json!({"id":"fake","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        )
+    };
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"
@@ -214,6 +227,58 @@ impl Run {
         );
     }
 
+    fn response_canceling_permissions(&mut self, id: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut permission_requests = 0;
+        while Instant::now() < deadline {
+            match self.lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    if value["method"] == "session/request_permission" {
+                        permission_requests += 1;
+                        assert_eq!(
+                            permission_requests, 1,
+                            "expected exactly one permission request, got: {value}"
+                        );
+                        self.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": value["id"],
+                            "result": {"outcome": {"outcome": "cancelled"}}
+                        }));
+                        continue;
+                    }
+                    if value.get("id") == Some(&json!(id)) {
+                        assert_eq!(permission_requests, 1);
+                        return value;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("ACP exited: {e}"),
+            }
+        }
+        panic!("ACP response timed out");
+    }
+
+    fn response_without_client_requests(&self, id: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            match self.lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    let value: Value = serde_json::from_str(&line).unwrap();
+                    if value.get("method").is_some() && value.get("id").is_some() {
+                        panic!("unexpected client request: {value}");
+                    }
+                    if value.get("id") == Some(&json!(id)) {
+                        return value;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => panic!("ACP exited: {e}"),
+            }
+        }
+        panic!("ACP response timed out");
+    }
+
     fn start_session(&mut self) -> String {
         self.send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true}}}}));
         assert!(self.response(0).get("result").is_some());
@@ -224,6 +289,45 @@ impl Run {
             .unwrap_or_else(|| panic!("session/new failed: {response}"))
             .to_owned()
     }
+}
+
+#[test]
+fn a_refused_prompt_does_not_ask_for_an_older_pending_permission() {
+    let model = FakeModel::start_with_tool(true);
+    let mut run = Run::new(&model);
+    let session = run.start_session();
+
+    run.send(json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"text","text":"permission-prompt"}]}}));
+    let first = run.response_canceling_permissions(2);
+    assert!(
+        first["result"].is_object(),
+        "expected cancelled prompt result: {first}"
+    );
+    assert_eq!(first["result"]["stopReason"], "cancelled");
+    let before = logs(&run.gait);
+    assert!(
+        before.contains("\"permissions\""),
+        "missing permissions event: {before}"
+    );
+    assert!(
+        !before.contains("permissionsReply"),
+        "unexpected permissions reply: {before}"
+    );
+
+    fs::write(run.gait.join("gait.jsonc"), br#"{ "inference": "fake", }"#).unwrap();
+    run.send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"text","text":"refused-prompt"}]}}));
+    let refused = run.response_without_client_requests(3);
+    assert_eq!(
+        refused["error"]["data"]["code"], "gait.config.invalid",
+        "wire error: {refused}"
+    );
+    let after = logs(&run.gait);
+    assert_eq!(after, before);
+    assert!(
+        !after.contains("permissionsReply"),
+        "unexpected permissions reply: {after}"
+    );
+    assert_eq!(model.count(), 1);
 }
 
 fn git_repo(path: &Path, home: &Path) {

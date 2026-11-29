@@ -3,6 +3,10 @@
 //! See docs/plans/2026-07-10-acp-adapter-phase2-design.md.
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use agent_client_protocol::schema::v1::{
     ContentBlock, ContentChunk, CurrentModeUpdate, MessageId, PermissionOption, PermissionOptionId,
@@ -330,6 +334,8 @@ pub struct AcpTurnSource {
     /// Where cancels this source initiates (a declined question, a cancelled
     /// permission) record who and why. First cause wins.
     cause: crate::notice_meta::CauseSlot,
+    /// Set by the sink when the preceding turn produced a result.
+    result_gate: Option<Arc<AtomicBool>>,
 }
 
 impl AcpTurnSource {
@@ -345,6 +351,12 @@ impl AcpTurnSource {
     /// Share the session's per-turn cancel-cause slot with this source.
     pub fn with_cause_slot(mut self, slot: crate::notice_meta::CauseSlot) -> Self {
         self.cause = slot;
+        self
+    }
+
+    /// Require a completed turn before inspecting pending interactions.
+    pub fn with_result_gate(mut self, gate: Arc<AtomicBool>) -> Self {
+        self.result_gate = Some(gate);
         self
     }
 
@@ -413,6 +425,7 @@ impl AcpTurnSource {
             gait_dir,
             cancel,
             cause: Default::default(),
+            result_gate: None,
         }
     }
 
@@ -448,6 +461,7 @@ impl AcpTurnSource {
             gait_dir,
             cancel,
             cause: Default::default(),
+            result_gate: None,
         }
     }
     /// A turn over the existing log with no new input: the retry of a turn that
@@ -467,6 +481,7 @@ impl AcpTurnSource {
             gait_dir,
             cancel,
             cause: Default::default(),
+            result_gate: None,
         }
     }
     /// Sends one `elicitation/create` request (a single free-text field) and
@@ -681,6 +696,12 @@ impl TurnSource for AcpTurnSource {
             return Some(start);
         }
 
+        if let Some(gate) = &self.result_gate
+            && !gate.swap(false, Ordering::SeqCst)
+        {
+            return None;
+        }
+
         // Post-turn: is the turn waiting for an interaction?
         let log_path = gait_core::session::live::log_path(&self.gait_dir, &self.sid);
         // The relay returns after the brain's terminal frame, while the
@@ -866,6 +887,7 @@ pub struct AcpTurnSink {
     session_id: SessionId,
     result: Option<RunResult>,
     cause: crate::notice_meta::CauseSlot,
+    result_gate: Arc<AtomicBool>,
 }
 
 impl AcpTurnSink {
@@ -875,11 +897,15 @@ impl AcpTurnSink {
             session_id,
             result: None,
             cause: Default::default(),
+            result_gate: Arc::new(AtomicBool::new(false)),
         }
     }
     pub fn with_cause_slot(mut self, slot: crate::notice_meta::CauseSlot) -> Self {
         self.cause = slot;
         self
+    }
+    pub fn result_gate(&self) -> Arc<AtomicBool> {
+        self.result_gate.clone()
     }
     pub fn take_result(&mut self) -> Option<RunResult> {
         self.result.take()
@@ -901,6 +927,7 @@ impl TurnSink for AcpTurnSink {
     }
     fn result(&mut self, r: &RunResult) {
         self.result = Some(r.clone());
+        self.result_gate.store(true, Ordering::SeqCst);
     }
     fn session_id(&mut self, _id: &str) {}
     fn diagnostic(&mut self, _level: Diag, _msg: &str) {}

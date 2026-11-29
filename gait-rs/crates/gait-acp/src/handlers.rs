@@ -473,6 +473,7 @@ pub fn build_agent_with_attestation(
                             let local = tokio::task::LocalSet::new();
                             let mut sink = AcpTurnSink::new(cx.clone(), session_id.clone())
                                 .with_cause_slot(cause_slot.clone());
+                            let result_gate = sink.result_gate();
                             // Install the fs delegate iff the client advertised BOTH
                             // fs methods; otherwise None -> disk I/O under the sandbox
                             // (today's behavior). The spine still authorizes every
@@ -514,7 +515,8 @@ pub fn build_agent_with_attestation(
                                     cancel,
                                 ),
                             }
-                            .with_cause_slot(cause_slot);
+                            .with_cause_slot(cause_slot)
+                            .with_result_gate(result_gate);
                             let opts = gait_turn_runner::TurnRunOpts {
                                 run_id: format!("acp-{sid_thread}"),
                                 session_id: sid_thread.clone(),
