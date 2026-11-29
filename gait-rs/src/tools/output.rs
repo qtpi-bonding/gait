@@ -273,9 +273,17 @@ pub(crate) fn failure_with_partial_output(what: &str, path: &Path, max_bytes: us
         bytes
     );
     let body_budget = max_bytes.saturating_sub(header.len());
-    let body = match read_full_output_preview_unbounded(&full, body_budget) {
-        Ok(body) => body,
-        Err(_) => return unreadable(),
+    let mut budget = body_budget;
+    let body = loop {
+        let preview = match read_full_output_preview_unbounded(&full, budget) {
+            Ok(preview) => preview,
+            Err(_) => return unreadable(),
+        };
+        if preview.len() <= body_budget || budget == 0 {
+            break preview;
+        }
+        let next_budget = ((budget as u128 * body_budget as u128) / preview.len() as u128) as usize;
+        budget = next_budget.min(budget - 1);
     };
     text_head_tail(&(header + &body), max_bytes)
 }
@@ -496,10 +504,30 @@ mod tests {
         let mut bytes = b"FIRST\n".to_vec();
         bytes.extend(std::iter::repeat_n(0xff, 10_000));
         bytes.extend_from_slice(b"\nLAST\n");
-        std::fs::write(&path, bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
 
         let result = failure_with_partial_output("what failed", &path, 400);
         assert!(result.len() <= 400);
+        assert_eq!(result.matches("bytes omitted").count(), 1);
+        let marker_start = result.find("\n... ").unwrap();
+        let marker_end = result[marker_start + 1..].find("\n").unwrap() + marker_start + 1;
+        let marker = &result[marker_start + 5..marker_end];
+        let omitted = marker
+            .strip_suffix(" bytes omitted ...")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let header_end = result.find(" bytes)]\n").unwrap() + " bytes)]\n".len();
+        let body = format!(
+            "{}{}",
+            &result[header_end..marker_start],
+            &result[marker_end + 1..]
+        );
+        let retained = body
+            .chars()
+            .map(|ch| if ch == '\u{fffd}' { 1 } else { ch.len_utf8() })
+            .sum::<usize>();
+        assert_eq!(retained + omitted, bytes.len());
         assert!(result.contains("FIRST"));
         assert!(result.contains("bytes omitted"));
         assert!(result.ends_with("\nLAST\n"));
@@ -510,11 +538,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("multibyte-tail.txt");
         let text = format!("FIRST\n{}\nLAST\n", "é".repeat(10_000));
-        std::fs::write(&path, text).unwrap();
+        std::fs::write(&path, &text).unwrap();
 
         for limit in [400, 401, 402, 403] {
             let result = failure_with_partial_output("what failed", &path, limit);
             assert!(result.len() <= limit);
+            assert_eq!(result.matches("bytes omitted").count(), 1);
+            let marker_start = result.find("\n... ").unwrap();
+            let marker_end = result[marker_start + 1..].find("\n").unwrap() + marker_start + 1;
+            let marker = &result[marker_start + 5..marker_end];
+            let omitted = marker
+                .strip_suffix(" bytes omitted ...")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let header_end = result.find(" bytes)]\n").unwrap() + " bytes)]\n".len();
+            let body = format!(
+                "{}{}",
+                &result[header_end..marker_start],
+                &result[marker_end + 1..]
+            );
+            let retained = body
+                .chars()
+                .map(|ch| if ch == '\u{fffd}' { 1 } else { ch.len_utf8() })
+                .sum::<usize>();
+            assert_eq!(omitted + retained, text.len());
             assert!(result.contains("FIRST"));
             assert!(result.contains("bytes omitted"));
             assert!(result.ends_with("\nLAST\n"));
