@@ -500,13 +500,21 @@ pub async fn cmd_run(
     let Some(outcome) = turn_or_grace(turn, grace_rx, &refreshes, &abandoned).await else {
         return Ok(0);
     };
-    let outcome = outcome.map_err(|e| CliError::failed_with("[gait] run error", e))?;
+    let mut outcome = outcome.map_err(|e| CliError::failed_with("[gait] run error", e))?;
 
     if sink.failed {
+        let turn_failure = outcome.failure.take();
         let error = outcome
             .run_result
             .as_ref()
             .and_then(failure_error)
+            .or_else(|| {
+                turn_failure.and_then(|e| {
+                    coded_error::from_anyhow(&e)
+                        .is_some()
+                        .then(|| CliError::failed_with("[gait] turn error", e))
+                })
+            })
             .unwrap_or_else(|| CliError::failed("[gait] turn failed; see the diagnostic above"));
         // A turn that recorded its own failure must not be recorded again by `report`.
         return Err(if sink.failure_recorded {

@@ -531,7 +531,7 @@ pub fn build_agent_with_attestation(
                                 fs_delegate,
                                 allow_intree: false,
                             };
-                            let outcome = local.block_on(
+                            let mut outcome = local.block_on(
                                 &rt,
                                 gait_turn_runner::run_turn_source(
                                     opts,
@@ -540,6 +540,12 @@ pub fn build_agent_with_attestation(
                                 )
                                 .instrument(span),
                             );
+                            // Surface a refused live turn through the existing error paths.
+                            if let Ok(result) = &mut outcome
+                                && let Some(failure) = result.failure.take()
+                            {
+                                outcome = Err(failure);
+                            }
                             map_thread.take_cascade(&sid_thread);
                             map_thread.clear_prompt_span(&sid_thread);
                             // Read once: the recorded signal and the stop reason must agree

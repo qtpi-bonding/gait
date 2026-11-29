@@ -109,6 +109,10 @@ impl TurnDriver for SealedTurnDriver {
         Ok(bl)
     }
 
+    async fn after_turn(&mut self, _sink: &mut dyn TurnSink, _result: &RunResult) {
+        self.last_error = None;
+    }
+
     /// A turn error surfaces to the caller through `last_error`, not as a
     /// loop break — `Continue` lets `run_loop`'s one-shot source exhaust
     /// normally so the loop returns `Ok(())`. That means the error does NOT
@@ -353,6 +357,8 @@ pub struct TurnRunOutcome {
     pub json: Option<serde_json::Value>,
     pub exit_code: Option<i32>,
     pub run_result: Option<RunResult>,
+    /// The error of a turn that ended without a failed result of its own.
+    pub failure: Option<anyhow::Error>,
 }
 
 /// Map a raw `RunResult` to the runner's own `TurnRunOutcome`. Same
@@ -415,6 +421,7 @@ fn run_result_to_outcome(run_result: RunResult) -> TurnRunOutcome {
         json,
         exit_code,
         run_result: Some(run_result),
+        failure: None,
     }
 }
 
@@ -512,8 +519,25 @@ async fn run_sealed_turn(
     )
     .await?;
 
+    let last_error = driver.last_error.take();
     match direct.result.take() {
-        Some(turn_result) => Ok(run_result_to_outcome(turn_result)),
+        Some(turn_result) => {
+            let is_failed = turn_result
+                .turns
+                .last()
+                .and_then(|turn| turn.outcome.as_ref())
+                .is_some_and(|outcome| {
+                    matches!(
+                        outcome,
+                        gait_core::proto::gait::log::v1::turn_result::Outcome::Failed(_)
+                    )
+                });
+            let mut outcome = run_result_to_outcome(turn_result);
+            if !is_failed {
+                outcome.failure = last_error;
+            }
+            Ok(outcome)
+        }
         // C1: a live source that exhausted without ever producing a
         // TurnResult (e.g. it only relayed permission/resume plumbing, or
         // yielded nothing this call) is the ordinary "still open" case, not
@@ -527,6 +551,7 @@ async fn run_sealed_turn(
             json: None,
             exit_code: None,
             run_result: None,
+            failure: last_error,
         }),
         // A literal one-shot source producing no result IS unexpected.
         // `driver.last_error` is set by `on_turn_error` whenever `run_loop`
@@ -534,10 +559,10 @@ async fn run_sealed_turn(
         // normally (see that fn's doc comment) — prefer it over the generic
         // fallback so the actual cause reaches the caller instead of a
         // contentless "no TurnResult" message.
-        None => Err(driver
-            .last_error
-            .take()
-            .unwrap_or_else(|| anyhow::anyhow!("run_loop returned without a TurnResult"))),
+        None => {
+            Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("run_loop returned without a TurnResult")))
+        }
     }
 }
 
