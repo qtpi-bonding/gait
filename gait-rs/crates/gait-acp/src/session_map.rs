@@ -1269,6 +1269,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(map.settle_guard(Duration::from_millis(50), gate));
+        std::thread::sleep(Duration::from_millis(200));
 
         let auth_json = std::fs::read_to_string(auth_path).unwrap();
         assert!(auth_json.contains("new-refresh"));

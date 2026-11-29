@@ -900,7 +900,7 @@ fn a_cancel_just_before_the_signal_is_recorded() {
     drop(stdin);
     run.finish(&session_id);
     assert!(
-        released.elapsed() < Duration::from_millis(1500),
-        "gait-acp did not exit within 1500 ms of releasing the refresh proxy"
+        released.elapsed() < Duration::from_millis(1200),
+        "gait-acp did not exit within 1200 ms of releasing the refresh proxy"
     );
 }
