@@ -574,10 +574,18 @@ pub fn load_config_with(gait_dir: &Path, policy: ConfigLoadPolicy) -> anyhow::Re
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(read_error) => {
-            let nothing_there = matches!(
+            let missing_path = matches!(
                 std::fs::symlink_metadata(&path),
                 Err(metadata_error) if metadata_error.kind() == std::io::ErrorKind::NotFound
             );
+            let dangling_symlink_ancestor = path.ancestors().any(|ancestor| {
+                matches!(
+                    std::fs::symlink_metadata(ancestor),
+                    Ok(metadata) if metadata.file_type().is_symlink()
+                        && std::fs::metadata(ancestor).is_err()
+                )
+            });
+            let nothing_there = missing_path && !dangling_symlink_ancestor;
             if read_error.kind() == std::io::ErrorKind::NotFound && nothing_there {
                 return Ok(GaitConfig::default());
             }
@@ -821,6 +829,42 @@ mod strict_load_io_tests {
         std::os::unix::fs::symlink(dir.path().join("missing"), dir.path().join("gait.jsonc"))
             .unwrap();
         assert_refused_and_lenient_default(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_load_refuses_a_dangling_gait_dir_symlink() {
+        let parent = TempDir::new().unwrap();
+        let gait_dir = parent.path().join("gait");
+        std::os::unix::fs::symlink(parent.path().join("missing"), &gait_dir).unwrap();
+        let err = load_config_with(&gait_dir, ConfigLoadPolicy::Strict)
+            .expect_err("Strict must refuse a dangling gait directory symlink");
+        assert_eq!(coded_error::facts_anyhow(&err).code, "gait.config.invalid");
+
+        let real_parent = TempDir::new().unwrap();
+        let link_parent = real_parent.path().join("parent-link");
+        std::os::unix::fs::symlink(real_parent.path().join("missing-parent"), &link_parent)
+            .unwrap();
+        let nested_gait_dir = link_parent.join("gait");
+        let err = load_config_with(&nested_gait_dir, ConfigLoadPolicy::Strict)
+            .expect_err("Strict must refuse a dangling parent symlink");
+        assert_eq!(coded_error::facts_anyhow(&err).code, "gait.config.invalid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_dir_or_a_live_symlinked_dir_is_default() {
+        let parent = TempDir::new().unwrap();
+        let missing_dir = parent.path().join("missing");
+        let missing = load_config_with(&missing_dir, ConfigLoadPolicy::Strict).unwrap();
+        assert_eq!(missing.deny, GaitConfig::default().deny);
+
+        let real_dir = parent.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let linked_dir = parent.path().join("linked");
+        std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
+        let live_link = load_config_with(&linked_dir, ConfigLoadPolicy::Strict).unwrap();
+        assert_eq!(live_link.deny, GaitConfig::default().deny);
     }
 
     #[test]
