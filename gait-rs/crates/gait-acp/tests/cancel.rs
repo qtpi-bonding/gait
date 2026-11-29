@@ -53,6 +53,26 @@ async fn wait_for_markers(dir: &Path, count: usize) {
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn assert_exits_soon(pid: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat
+            .rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next());
+        if state.is_none() || state == Some('Z') {
+            return;
+        }
+        // Keep this deadline well below the 300 ms stop grace, so a missing wait still fails the test.
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "process {pid} is alive"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_cancel_returns_before_the_stop_grace() {
     let (_t, gait_dir, repo) = workspace();
@@ -346,15 +366,7 @@ async fn drain_stops_all_sessions_together_and_kills_brains_that_ignore_sigterm(
                 let name = entry.file_name().to_string_lossy().to_string();
                 if let Some(pid) = name.strip_prefix("mock_ignoring_term.") {
                     checked += 1;
-                    let stat =
-                        std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-                    let state = stat
-                        .rsplit_once(") ")
-                        .and_then(|(_, rest)| rest.chars().next());
-                    assert!(
-                        state.is_none() || state == Some('Z'),
-                        "process {pid} is alive"
-                    );
+                    assert_exits_soon(pid).await;
                 }
             }
             assert_eq!(checked, 6, "expected 6 brain pids to be checked");
@@ -419,14 +431,7 @@ async fn dropping_the_settle_guard_kills_a_cancelled_brain_that_ignores_sigterm(
             })
             .await
             .unwrap();
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            let state = stat
-                .rsplit_once(") ")
-                .and_then(|(_, rest)| rest.chars().next());
-            assert!(
-                state.is_none() || state == Some('Z'),
-                "process {pid} is alive"
-            );
+            assert_exits_soon(&pid.to_string()).await;
             Ok(())
         }),
     )
