@@ -34,6 +34,9 @@ pub(crate) struct TurnCtx {
     pub exe: std::path::PathBuf,
     pub group: std::sync::Arc<dyn crate::process::Containment>,
     pub sandbox_on: bool,
+    /// This spine runs with `--allow-intree`, so the children it launches get
+    /// the flag; never set from config or by the model.
+    pub allow_intree: bool,
     pub diag: crate::turn::DiagnosticSink,
     /// The agent's identity for signing direct events (`spawn_agent`). Read once
     /// at the spine entry; `None` means spawn fails hard.
@@ -113,6 +116,7 @@ pub(super) fn test_ctx(
         exe: std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("gait")),
         group: crate::process::establish(None),
         sandbox_on: false,
+        allow_intree: false,
         diag: crate::turn::DiagnosticSink::new(ws, session_id),
         identity,
     }

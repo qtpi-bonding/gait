@@ -78,6 +78,7 @@ pub(crate) fn launch_child(
         auto: true,
         inference,
         sandbox_locked: ctx.sandbox_on,
+        allow_intree: ctx.allow_intree,
         cascade_group,
         ..Default::default()
     }
@@ -690,17 +691,12 @@ mod tests {
             exe: sleep_exe,
             group: group.clone(),
             sandbox_on: false,
+            allow_intree: false,
             diag: crate::turn::DiagnosticSink::new(ws.path(), "parent"),
             identity: None,
         };
 
-        // Spawn the "enrolled" subagent: launch_child with detached=false.
-        // We pass a dummy session_id; since the exe is `sleep`, args after `run`
-        // are ignored — sleep just reads arg[1] as duration.  We can't fully
-        // exercise the gait CLI here, so we test containment membership directly
-        // by spawning sleep via the group APIs and verifying kill_all behavior.
-
-        // Enrolled child via the group directly (mirrors what launch_child does).
+        // Spawn an enrolled child directly, mirroring launch_child's containment.
         let mut enrolled_cmd = std::process::Command::new("sleep");
         enrolled_cmd
             .arg("60")
@@ -711,41 +707,134 @@ mod tests {
             .group
             .spawn_enrolled(enrolled_cmd)
             .expect("spawn enrolled");
-        let enrolled_pid = enrolled.id() as i32;
-
-        // Detached (peer) child via the group directly (mirrors what launch_child does).
+        // Spawn a detached peer directly, mirroring launch_child's containment.
         let mut peer_cmd = std::process::Command::new("sleep");
         peer_cmd
             .arg("60")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        let (mut peer, peer_pid) = ctx.group.spawn_detached(peer_cmd).expect("spawn detached");
+        let (mut peer, _) = ctx.group.spawn_detached(peer_cmd).expect("spawn detached");
 
-        // Kill all enrolled processes.
+        let enrolled_running = matches!(enrolled.try_wait(), Ok(None));
+        let peer_running = matches!(peer.try_wait(), Ok(None));
         ctx.group.kill_all().expect("kill_all");
-        std::thread::sleep(std::time::Duration::from_millis(300));
 
-        // Reap the enrolled child so it's not a zombie.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut enrolled_exited = false;
+        while std::time::Instant::now() < deadline {
+            match enrolled.try_wait() {
+                Ok(Some(_)) => {
+                    enrolled_exited = true;
+                    break;
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    enrolled_exited = true;
+                    break;
+                }
+                Ok(None) | Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let peer_survives = matches!(peer.try_wait(), Ok(None));
+
+        let _ = peer.kill();
+        let _ = peer.wait();
+        let _ = enrolled.kill();
         let _ = enrolled.wait();
 
-        // Enrolled child must be dead.
-        let enrolled_alive = unsafe { libc::kill(enrolled_pid, 0) };
-        // Peer must still be alive.
-        let peer_alive = unsafe { libc::kill(peer_pid, 0) };
-
-        // Clean up peer.
-        unsafe { libc::kill(peer_pid, libc::SIGKILL) };
-        let _ = peer.wait();
-
-        assert_eq!(
-            enrolled_alive, -1,
-            "enrolled subagent (pid {enrolled_pid}) should be dead after kill_all"
+        assert!(
+            enrolled_running,
+            "enrolled child should be running before kill_all"
         );
-        assert_eq!(
-            peer_alive, 0,
-            "breakaway peer (pid {peer_pid}) should survive kill_all"
+        assert!(
+            peer_running,
+            "detached peer should be running before kill_all"
         );
+        assert!(enrolled_exited, "enrolled child should exit after kill_all");
+        assert!(peer_survives, "detached peer should survive kill_all");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_launched_child_gets_allow_intree_only_when_the_spine_has_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for allow in [true, false] {
+            for detached in [false, true] {
+                let ws = tempfile::TempDir::new().unwrap();
+                let argv_path = ws.path().join("argv");
+                let argv_tmp = ws.path().join("argv.tmp");
+                let pid_path = ws.path().join("pid");
+                let exe = ws.path().join("child.sh");
+                std::fs::write(
+                    &exe,
+                    format!(
+                        "#!/bin/sh\necho $$ > '{}'\nprintf '%s\\n' \"$@\" > '{}'\nmv '{}' '{}'\n",
+                        pid_path.display(),
+                        argv_tmp.display(),
+                        argv_tmp.display(),
+                        argv_path.display()
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let group = crate::process::establish(None);
+                let ctx = TurnCtx {
+                    gait_dir: ws.path().to_path_buf(),
+                    codebase: ws.path().to_path_buf(),
+                    session_id: "parent".to_string(),
+                    repos: crate::git::Repos::production(),
+                    exe,
+                    group,
+                    sandbox_on: false,
+                    allow_intree: allow,
+                    diag: crate::turn::DiagnosticSink::new(ws.path(), "parent"),
+                    identity: None,
+                };
+                let launched = launch_child(&ctx, "child-session", detached, None).unwrap();
+                let subagent_group = if let Some((mut child, group)) = launched {
+                    child.wait().unwrap();
+                    Some(group)
+                } else {
+                    None
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !argv_path.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(
+                    argv_path.exists(),
+                    "child did not write argv (allow={allow}, detached={detached})"
+                );
+                if detached {
+                    let pid: libc::pid_t = std::fs::read_to_string(&pid_path)
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    // SAFETY: the child is this test process's own child and is about to exit.
+                    let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+                    assert_eq!(
+                        waited, pid,
+                        "waitpid must reap the detached child (allow={allow}, detached={detached})"
+                    );
+                }
+                let argv_contents = std::fs::read_to_string(&argv_path).unwrap();
+                let args: Vec<&str> = argv_contents.lines().collect();
+                assert_eq!(
+                    args.iter().filter(|arg| **arg == "--allow-intree").count(),
+                    usize::from(allow),
+                    "--allow-intree count must match allow={allow}, detached={detached}"
+                );
+                assert!(args.contains(&"run"));
+                assert!(args.contains(&"child-session"));
+                drop(subagent_group);
+                drop(ctx);
+                drop(ws);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -789,6 +878,7 @@ mod tests {
             exe,
             group,
             sandbox_on: false,
+            allow_intree: false,
             diag: crate::turn::DiagnosticSink::new(ws.path(), "parent"),
             identity: None,
         };
