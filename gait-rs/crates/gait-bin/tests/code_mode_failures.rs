@@ -27,8 +27,9 @@ fn newest_tool_content(run: &Run, step: usize) -> String {
 
 fn path_from_marker(text: &str) -> (&str, usize) {
     let marker = text.rsplit_once("[full output: ").unwrap().1;
-    let (path, size) = marker.trim_end_matches(']').rsplit_once(" (").unwrap();
-    (path, size.trim_end_matches(" bytes").parse().unwrap())
+    let marker = marker.strip_suffix(" bytes)]").unwrap();
+    let (path, size) = marker.rsplit_once(" (").unwrap();
+    (path, size.parse().unwrap())
 }
 
 fn find_output_file(run: &Run, path: &str) -> std::path::PathBuf {
@@ -91,7 +92,8 @@ fn assert_large_error(run: &Run, step: usize, head: &str, tail: &str) -> String 
         context()
     );
     assert!(
-        result.starts_with("error:"),
+        result.starts_with("[Tool output truncated by Gait: original was ")
+            && result.contains("\n\nerror: Code Mode evaluation failed: "),
         "result start/end: {:?} ... {:?}; {}",
         result_head,
         result_tail,
