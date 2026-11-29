@@ -144,6 +144,7 @@ pub fn fake_jwt(claims: serde_json::Value) -> String {
 pub struct StubResponse {
     pub status: u16,
     pub body: String,
+    pub delay: std::time::Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -240,7 +241,9 @@ impl StubServer {
                         .unwrap_or(StubResponse {
                             status: 404,
                             body: String::new(),
+                            delay: std::time::Duration::ZERO,
                         });
+                    tokio::time::sleep(response.delay).await;
                     let message = format!(
                         "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         response.status,
@@ -268,6 +271,24 @@ impl StubServer {
             StubResponse {
                 status,
                 body: body.into(),
+                delay: std::time::Duration::ZERO,
+            },
+        );
+    }
+
+    pub fn respond_after(
+        &self,
+        path: &str,
+        delay: std::time::Duration,
+        status: u16,
+        body: impl Into<String>,
+    ) {
+        self.routes.lock().expect("route lock poisoned").insert(
+            path.into(),
+            StubResponse {
+                status,
+                body: body.into(),
+                delay,
             },
         );
     }

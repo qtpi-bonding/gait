@@ -1,3 +1,4 @@
+use crate::refresh_gate::{RefreshGate, REVOKE_TIMEOUT, TOKEN_REQUEST_TIMEOUT};
 use crate::store::PendingLogin;
 use crate::{
     ct_eq, AuthContext, AuthError, AuthMethod, LoginCompletion, LoginFlow, LogoutReport,
@@ -9,7 +10,6 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use std::time::Duration;
 
 pub const SIGNIN_PROVIDER_ID: &str = "openai-signin";
 pub const SIGNIN_METHOD_ID: &str = "chatgpt-signin";
@@ -20,7 +20,6 @@ pub const RESOURCE: &str = "https://api.openai.com/v1";
 pub const PENDING_TTL_SECONDS: u64 = 600;
 const PLAN_SCOPE: &str = "chatgpt.tokens.use.direct";
 pub const REFRESH_THRESHOLD_S: u64 = 45 * 60;
-const REVOKE_TIMEOUT_SECONDS: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoints {
@@ -334,6 +333,7 @@ pub struct ChatGptSignIn {
     pub(crate) endpoints: Endpoints,
     http: reqwest::Client,
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    refreshes: Arc<RefreshGate>,
 }
 
 impl ChatGptSignIn {
@@ -341,7 +341,7 @@ impl ChatGptSignIn {
         Self {
             endpoints: Endpoints::openai(),
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
+                .timeout(TOKEN_REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("valid HTTP client configuration"),
@@ -351,6 +351,7 @@ impl ChatGptSignIn {
                     .unwrap_or_default()
                     .as_secs()
             }),
+            refreshes: RefreshGate::process(),
         }
     }
 
@@ -359,12 +360,19 @@ impl ChatGptSignIn {
         Self {
             endpoints,
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
+                .timeout(TOKEN_REQUEST_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("valid HTTP client configuration"),
             now,
+            refreshes: RefreshGate::default().into(),
         }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_refresh_gate(mut self, refreshes: Arc<RefreshGate>) -> Self {
+        self.refreshes = refreshes;
+        self
     }
 }
 
@@ -478,7 +486,7 @@ async fn revoke(http: &reqwest::Client, endpoint: &str, client_id: &str, token: 
             ("token_type_hint", "refresh_token"),
             ("client_id", client_id),
         ])
-        .timeout(Duration::from_secs(REVOKE_TIMEOUT_SECONDS))
+        .timeout(REVOKE_TIMEOUT)
         .send()
         .await;
 }
@@ -741,6 +749,7 @@ impl AuthMethod for ChatGptSignIn {
         if tokens.expires_at_unix_s.saturating_sub(now) >= REFRESH_THRESHOLD_S {
             return Ok(ResolvedCredential::Subscription(stored));
         }
+        let _refresh = self.refreshes.begin().await;
         let response = self
             .http
             .post(&self.endpoints.token)
@@ -1470,6 +1479,116 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_closed_gate_sends_no_refresh_request() {
+        let server = StubServer::new().await;
+        let gate = Arc::new(RefreshGate::default());
+        let auth = ChatGptSignIn::for_tests(test_endpoints(&server), clock(100))
+            .with_refresh_gate(gate.clone());
+        let store = MemoryStore::new();
+        save(&store, live_credential("oaiapp_x", "subject")).await;
+        gate.close();
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            auth.ensure_fresh(SIGNIN_PROVIDER_ID, &AuthContext { store: &store }),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(server.requests().is_empty());
+        assert_eq!(
+            persisted_secret(&store).await.tokens.unwrap().refresh_token,
+            "old-refresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_is_in_flight_until_it_is_saved() {
+        let server = StubServer::new().await;
+        server.respond_after(
+            "/token",
+            Duration::from_millis(500),
+            200,
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        );
+        let gate = Arc::new(RefreshGate::default());
+        let auth = Arc::new(
+            ChatGptSignIn::for_tests(test_endpoints(&server), clock(100))
+                .with_refresh_gate(gate.clone()),
+        );
+        let store = MemoryStore::new();
+        save(&store, live_credential("oaiapp_x", "subject")).await;
+        let context = AuthContext { store: &store };
+        let refresh = auth.ensure_fresh(SIGNIN_PROVIDER_ID, &context);
+        let check = async {
+            loop {
+                if server
+                    .requests()
+                    .iter()
+                    .any(|request| request.path == "/token")
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert!(gate.close());
+            gate.drained().await;
+            persisted_secret(&store).await.tokens.unwrap().refresh_token
+        };
+        let (result, refresh_token) = tokio::join!(refresh, check);
+        result.unwrap();
+        assert_eq!(refresh_token, "new-refresh");
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_releases_the_gate() {
+        let server = StubServer::new().await;
+        server.respond("/token", 503, "temporary");
+        let gate = Arc::new(RefreshGate::default());
+        let auth = ChatGptSignIn::for_tests(test_endpoints(&server), clock(100))
+            .with_refresh_gate(gate.clone());
+        let store = MemoryStore::new();
+        save(&store, live_credential("oaiapp_x", "subject")).await;
+
+        assert!(matches!(
+            auth.ensure_fresh(SIGNIN_PROVIDER_ID, &AuthContext { store: &store })
+                .await,
+            Err(AuthError::Retryable(_))
+        ));
+        assert!(!gate.close());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_waiting_for_the_lock_is_not_in_flight() {
+        let server = StubServer::new().await;
+        server.respond(
+            "/token",
+            200,
+            r#"{"access_token":"new-access","expires_in":3600}"#,
+        );
+        let gate = Arc::new(RefreshGate::default());
+        let auth = ChatGptSignIn::for_tests(test_endpoints(&server), clock(100))
+            .with_refresh_gate(gate.clone());
+        let store = MemoryStore::new();
+        save(&store, live_credential("oaiapp_x", "subject")).await;
+        let guard = store.lock().await.unwrap();
+        let context = AuthContext { store: &store };
+        let refresh = auth.ensure_fresh(SIGNIN_PROVIDER_ID, &context);
+        tokio::pin!(refresh);
+
+        let check = async {
+            sleep(Duration::from_millis(100)).await;
+            assert!(!gate.close());
+            drop(guard);
+            sleep(Duration::from_millis(500)).await;
+            assert!(server.requests().is_empty());
+        };
+        tokio::select! {
+            _ = &mut refresh => panic!("ensure_fresh must stay pending"),
+            _ = check => {}
+        }
     }
 
     #[tokio::test]
