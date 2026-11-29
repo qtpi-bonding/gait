@@ -643,14 +643,13 @@ mod linux {
         pgid: AtomicI32,
         /// Pids to wait on in kill_all (no zombies).
         owned: Mutex<Vec<i32>>,
-        /// True when we inherited (are a subagent); we kill but don't re-kill parent work.
+        /// True when this spine joined its parent's process group, which is not
+        /// its to kill.
         inherited: bool,
         /// Arm SIGKILL once only.
         killed: AtomicBool,
         /// Set when a caller explicitly requests a stop.
         stop_requested: AtomicBool,
-        /// Detached-sibling cgroup path (used by spawn_detached in cgroup mode).
-        detached_dir: Mutex<Option<std::path::PathBuf>>,
     }
 
     impl CgroupContainment {
@@ -666,25 +665,15 @@ mod linux {
                 inherited: false,
                 killed: AtomicBool::new(false),
                 stop_requested: AtomicBool::new(false),
-                detached_dir: Mutex::new(None),
             }
         }
 
-        /// Inherit an existing handle from a parent spine (subagent path).
-        /// `handle` is either a cgroup path or a pgid integer (degrade path).
+        /// Inherit an existing handle from a parent spine.
+        /// A cgroup handle names a blocking subagent's work directory.
         pub fn new_inherited(handle: String) -> Self {
             let handle_path = std::path::PathBuf::from(&handle);
-            let is_subagent = handle.starts_with("/sys/fs/cgroup")
-                && handle_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(SUBAGENT_PREFIX));
             let cgroup_dir = if handle.starts_with("/sys/fs/cgroup") {
-                if is_subagent {
-                    Some(handle_path.join(SUBAGENT_WORK))
-                } else {
-                    Some(handle_path)
-                }
+                Some(handle_path.join(SUBAGENT_WORK))
             } else {
                 None
             };
@@ -693,14 +682,14 @@ mod linux {
             } else {
                 0
             };
+            let inherited = cgroup_dir.is_none();
             Self {
                 cgroup_dir,
                 pgid: AtomicI32::new(pgid),
                 owned: Mutex::new(Vec::new()),
-                inherited: !is_subagent,
+                inherited,
                 killed: AtomicBool::new(false),
                 stop_requested: AtomicBool::new(false),
-                detached_dir: Mutex::new(None),
             }
         }
 
@@ -762,6 +751,22 @@ mod linux {
         let rest = name.strip_prefix(SUBAGENT_PREFIX)?;
         let pid = rest.split('-').next()?.parse().ok()?;
         Some((subagent.parent()?.to_path_buf(), pid))
+    }
+
+    /// Remove empty detached groups belonging to this containment.
+    fn remove_empty_detached_groups(dir: &std::path::Path) {
+        let Some(parent) = dir.parent() else { return };
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let prefix = format!("{name}-detached-");
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_dir(entry.path());
+                }
+            }
+        }
     }
 
     unsafe fn add_cgroup_move_pre_exec(cmd: &mut Command, dir: &std::path::Path) {
@@ -896,51 +901,18 @@ mod linux {
         }
     }
 
-    fn is_our_child(pid: i32) -> bool {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return false;
-        };
-        let Some(after_comm) = stat.rfind(')') else {
-            return false;
-        };
-        let fields: Vec<&str> = stat[after_comm + 1..].split_whitespace().collect();
-        fields.get(1).and_then(|ppid| ppid.parse::<u32>().ok()) == Some(std::process::id())
-    }
-
     impl Drop for CgroupContainment {
         fn drop(&mut self) {
-            if !self.inherited {
+            if let Some(ref dir) = self.cgroup_dir {
                 // Best-effort cleanup of this turn's cgroup dirs. rmdir fails
                 // harmlessly while processes remain inside; ignore all errors.
-                if let Some(ref dir) = self.cgroup_dir {
-                    // A freshly killed cgroup is still draining: the first
-                    // rmdir fails with EBUSY until the kernel empties it, so
-                    // retry briefly. Give up after ~1 s; leftover dirs are
-                    // harmless, the next owner uses a fresh name.
-                    for child in cgroup_dirs(dir).into_iter().rev() {
-                        if !remove_cgroup_dir_with_retry(&child, 20, Duration::from_millis(50)) {
-                            // Best-effort: failure (e.g. EBUSY) is harmless.
-                        }
+                // A freshly killed cgroup is still draining: retry briefly.
+                for child in cgroup_dirs(dir).into_iter().rev() {
+                    if !remove_cgroup_dir_with_retry(&child, 20, Duration::from_millis(50)) {
+                        // Best-effort: failure (e.g. EBUSY) is harmless.
                     }
                 }
-                if let Ok(guard) = self.detached_dir.lock() {
-                    if let Some(ref dir) = *guard {
-                        let nested = self
-                            .cgroup_dir
-                            .as_deref()
-                            .and_then(nested_work_parent_and_creator)
-                            .is_some();
-                        // A nested subagent does not wait because a detached peer may still be in the directory.
-                        let (attempts, pause) = if nested {
-                            (1, Duration::ZERO)
-                        } else {
-                            (20, Duration::from_millis(50))
-                        };
-                        if !remove_cgroup_dir_with_retry(dir, attempts, pause) {
-                            // Best-effort: failure (e.g. EBUSY) is harmless.
-                        }
-                    }
-                }
+                remove_empty_detached_groups(dir);
             }
         }
     }
@@ -1036,52 +1008,26 @@ mod linux {
 
         fn spawn_detached(&self, mut cmd: Command) -> io::Result<(Child, i32)> {
             if self.in_cgroup_mode() {
-                // Create a sibling cgroup for the detached process so kill_all on the
-                // work cgroup never touches it.
-                let pid_self = std::process::id();
                 let dir = self.cgroup_dir.as_ref().unwrap();
-                let subagent = dir.file_name().and_then(|n| n.to_str()) == Some(SUBAGENT_WORK)
-                    && dir
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with(SUBAGENT_PREFIX));
-                let detached_path = std::path::PathBuf::from(format!(
+                let group = std::path::PathBuf::from(format!(
                     "{}-detached-{}",
                     detached_base(dir).display(),
-                    pid_self
+                    std::process::id()
                 ));
-                let _ = std::fs::create_dir_all(&detached_path);
-                {
-                    let mut d = self.detached_dir.lock().unwrap();
-                    *d = Some(std::path::PathBuf::from(&detached_path));
-                }
-                if subagent {
-                    unsafe { add_cgroup_move_pre_exec(&mut cmd, &detached_path) };
-                } else {
-                    cmd.arg("--cascade-group").arg(&detached_path);
-                }
-                // Child runs with setsid (own session) so SIGHUP from parent exit is not delivered.
-                unsafe {
-                    cmd.pre_exec(|| {
-                        libc::setsid();
-                        Ok(())
-                    });
-                }
-                let c = cmd.spawn()?;
-                let pid = c.id() as i32;
-                Ok((c, pid))
-            } else {
-                unsafe {
-                    cmd.pre_exec(|| {
-                        libc::setsid();
-                        Ok(())
-                    });
-                }
-                let c = cmd.spawn()?;
-                let pid = c.id() as i32;
-                Ok((c, pid))
+                std::fs::create_dir_all(&group)?;
+                // SAFETY: the hook only writes the child pid to the cgroup's procs file.
+                unsafe { add_cgroup_move_pre_exec(&mut cmd, &group) };
             }
+            // SAFETY: setsid is async-signal-safe and runs between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn()?;
+            let pid = child.id() as i32;
+            Ok((child, pid))
         }
 
         fn kill_all(&self) -> io::Result<()> {
@@ -1131,20 +1077,7 @@ mod linux {
         fn stop(&self) -> io::Result<()> {
             self.stop_requested.store(true, Ordering::SeqCst);
             if let Some(ref dir) = self.cgroup_dir {
-                if self.inherited {
-                    // Inherited cgroup members belong to the parent; only ask our
-                    // explicitly owned children to stop.
-                    let pids = self.owned.lock().unwrap().clone();
-                    for pid in pids {
-                        if pid > 0 && is_our_child(pid) {
-                            unsafe {
-                                libc::kill(pid, libc::SIGTERM);
-                            }
-                        }
-                    }
-                } else {
-                    term_cgroup(dir, std::process::id() as i32);
-                }
+                term_cgroup(dir, std::process::id() as i32);
                 std::thread::sleep(STOP_GRACE);
                 kill_cgroup(dir);
             } else {
@@ -1188,15 +1121,13 @@ mod linux {
 
     // ── pidfd parent-watch ─────────────────────────────────────────────────────
 
-    /// Spawn a background task that watches the parent process via pidfd.
-    /// When the parent dies (even SIGKILL), calls kill_all() on the inherited containment.
-    /// Only relevant when we are a subagent (inherited = true).
+    /// Spawn a background task that watches a group's creator via pidfd.
     /// The returned bool is true when the process is already gone and no watch was installed.
-    pub fn spawn_pidfd_watch(containment: Arc<dyn Containment>, parent_pid: i32) -> bool {
+    pub fn spawn_pidfd_watch(group: std::path::PathBuf, creator: i32) -> bool {
         use std::os::unix::io::{FromRawFd, OwnedFd};
         use tokio::io::unix::AsyncFd;
 
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, parent_pid, 0) };
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, creator, 0) };
         if fd < 0 {
             return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         }
@@ -1216,7 +1147,7 @@ mod linux {
             };
             // Wait for the pidfd to become readable — that means the parent exited.
             let _ = async_fd.readable().await;
-            let _ = containment.kill_all();
+            kill_cgroup(&group);
         });
         false
     }
@@ -1225,27 +1156,17 @@ mod linux {
 
     pub fn establish_linux(inherited: Option<String>) -> Arc<dyn Containment> {
         if let Some(handle) = inherited {
-            let arc: Arc<dyn Containment> = Arc::new(CgroupContainment::new_inherited(handle));
-            // Watch the parent process via pidfd: if parent dies (even SIGKILL),
-            // kill_all() the inherited group so orphaned children don't linger.
-            let nested = arc
-                .handle()
-                .and_then(|handle| nested_work_parent_and_creator(std::path::Path::new(&handle)));
-            let is_nested = nested.is_some();
-            let (watch, parent_pid) = if let Some((parent, creator)) = nested {
-                (
-                    Arc::new(CgroupContainment::new_inherited(
-                        parent.to_string_lossy().into_owned(),
-                    )) as Arc<dyn Containment>,
-                    creator,
-                )
-            } else {
-                (arc.clone(), unsafe { libc::getppid() })
-            };
-            if spawn_pidfd_watch(watch.clone(), parent_pid) && is_nested {
-                let _ = watch.kill_all();
+            let c = CgroupContainment::new_inherited(handle);
+            if let Some((parent, creator)) = c
+                .cgroup_dir
+                .as_deref()
+                .and_then(nested_work_parent_and_creator)
+            {
+                if spawn_pidfd_watch(parent.clone(), creator) {
+                    kill_cgroup(&parent);
+                }
             }
-            arc
+            Arc::new(c)
         } else {
             let c = CgroupContainment::new_owner();
             Arc::new(c)
@@ -1279,7 +1200,6 @@ mod linux {
                 inherited: false,
                 killed: AtomicBool::new(false),
                 stop_requested: AtomicBool::new(false),
-                detached_dir: Mutex::new(None),
             }
         }
 
@@ -1352,6 +1272,16 @@ mod linux {
                 Err(error) => panic!("try_wait before cleanup: {error}"),
             }
             let _ = child.wait();
+        }
+
+        struct ChildCleanup(Option<Child>);
+
+        impl Drop for ChildCleanup {
+            fn drop(&mut self) {
+                if let Some(child) = &mut self.0 {
+                    kill_and_wait(child);
+                }
+            }
         }
 
         fn enrolled_script(
@@ -1448,7 +1378,7 @@ mod linux {
             let mut enrolled = enrolled_script(&c, script, &enrolled_ready, None);
             wait_ready(&enrolled_ready);
 
-            let peer_script = "if [ -n \"$1\" ]; then echo $$ > \"$1/cgroup.procs\"; fi; : > \"$READY\"; exec sleep 60";
+            let peer_script = ": > \"$READY\"; exec sleep 60";
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(peer_script).env("READY", &ready);
             let (mut peer, _) = c.spawn_detached(cmd).expect("spawn detached peer");
@@ -1536,108 +1466,6 @@ mod linux {
         }
 
         #[test]
-        fn inherited_stop_skips_an_owned_pid_that_is_not_our_child_in_cgroup_mode() {
-            let Some(owner) = owner_for_mode(true) else {
-                return;
-            };
-            let dir = test_dir();
-            let ready = dir.join("ready");
-            let mark = dir.join("mark");
-            let pidfile = dir.join("pid");
-            let go = dir.join("go");
-            let grandchild = r#"trap 'echo got > "$MARK"; exit 0' TERM; : > "$READY"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done"#;
-            let outer = r#"i=0; while [ ! -e "$GO" ] && [ $i -lt 1200 ]; do sleep 0.01; i=$((i+1)); done; sh -c "$GRANDCHILD" & echo $! > "$PIDFILE"; wait"#;
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c")
-                .arg(outer)
-                .env("READY", &ready)
-                .env("MARK", &mark)
-                .env("PIDFILE", &pidfile)
-                .env("GO", &go)
-                .env("GRANDCHILD", grandchild);
-            owner
-                .configure_enrolled(&mut cmd)
-                .expect("configure enrolled child");
-            let mut owner_child = cmd.spawn().expect("spawn enrolled child");
-            owner.register_pid(owner_child.id() as i32);
-            std::fs::write(&go, "").expect("write go file");
-            wait_ready(&ready);
-            let pid_deadline = Instant::now() + Duration::from_secs(10);
-            let grandchild_pid = loop {
-                if let Ok(contents) = std::fs::read_to_string(&pidfile) {
-                    if let Ok(pid) = contents.trim().parse::<i32>() {
-                        break pid;
-                    }
-                }
-                if Instant::now() >= pid_deadline {
-                    panic!("grandchild pidfile did not contain a number");
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            assert_eq!(
-                unsafe { libc::kill(grandchild_pid, 0) },
-                0,
-                "grandchild must be alive before stop"
-            );
-            let procs =
-                std::fs::read_to_string(format!("{}/cgroup.procs", owner.handle().unwrap()))
-                    .expect("read cgroup.procs");
-            assert!(
-                procs
-                    .lines()
-                    .any(|line| line.trim() == grandchild_pid.to_string()),
-                "grandchild must be in the owner's cgroup: {procs}"
-            );
-            let inherited = CgroupContainment::new_inherited(owner.handle().unwrap());
-            inherited.owned.lock().unwrap().push(grandchild_pid);
-            inherited.stop().expect("inherited stop");
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(
-                !mark.exists(),
-                "inherited stop signaled a pid that is not our child"
-            );
-            let _ = owner.kill_all();
-            let _ = owner_child.wait();
-            let _ = std::fs::remove_dir_all(dir);
-        }
-
-        #[test]
-        fn inherited_stop_does_not_sigterm_the_parents_processes_in_cgroup_mode() {
-            let Some(owner) = owner_for_mode(true) else {
-                return;
-            };
-            let dir = test_dir();
-            let owner_ready = dir.join("owner-ready");
-            let owner_mark = dir.join("owner-mark");
-            let inherited_ready = dir.join("inherited-ready");
-            let inherited_mark = dir.join("inherited-mark");
-            let script = "trap 'echo got > \"$MARK\"; exit 0' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
-            let mut owner_child = enrolled_script(&owner, script, &owner_ready, Some(&owner_mark));
-            wait_ready(&owner_ready);
-            let inherited = CgroupContainment::new_inherited(owner.handle().unwrap());
-            let mut inherited_child =
-                enrolled_script(&inherited, script, &inherited_ready, Some(&inherited_mark));
-            wait_ready(&inherited_ready);
-            inherited.stop().expect("inherited stop");
-            let inherited_status = wait_dead(&mut inherited_child, Duration::from_secs(2));
-            let owner_status = wait_dead(&mut owner_child, Duration::from_secs(2));
-            if inherited_status.is_none() {
-                kill_and_wait(&mut inherited_child);
-            }
-            if owner_status.is_none() {
-                kill_and_wait(&mut owner_child);
-            }
-            assert!(
-                inherited_mark.exists(),
-                "inherited child did not get SIGTERM"
-            );
-            assert!(!owner_mark.exists(), "owner child unexpectedly got SIGTERM");
-            let _ = owner.kill_all();
-            let _ = std::fs::remove_dir_all(dir);
-        }
-
-        /// On Linux: enroll a child, kill_all → child must be dead.
-        #[test]
         fn linux_enroll_then_kill() {
             let c = establish_linux(None);
             let mut cmd = std::process::Command::new("sleep");
@@ -1660,39 +1488,139 @@ mod linux {
             );
         }
 
-        /// spawn_detached child survives kill_all on the main cgroup.
-        #[test]
-        fn linux_detached_survives_kill() {
-            let c = establish_linux(None);
-
-            let mut det_cmd = std::process::Command::new("sleep");
-            det_cmd.arg("60");
-            let (mut detached, det_pid) = c.spawn_detached(det_cmd).expect("spawn detached");
-
-            // Enroll another child in the work cgroup.
-            let mut work_cmd = std::process::Command::new("sleep");
-            work_cmd.arg("60");
-            let mut work_child = c.spawn_enrolled(work_cmd).expect("spawn enrolled");
-
-            c.kill_all().expect("kill_all");
-            std::thread::sleep(std::time::Duration::from_millis(200));
-
-            // Detached child should still be alive.
-            let alive = unsafe { libc::kill(det_pid, 0) };
-            // Clean up detached child.
-            unsafe {
-                libc::kill(det_pid, libc::SIGKILL);
-            }
-            let _ = detached.wait();
-            let _ = work_child.wait();
-
-            // alive == 0 means the process still exists (what we want).
-            // On CI cgroup may not be writable so kill_all may be a no-op for cgroup mode.
-            // Either way the detached process should not have been killed by kill_all.
+        fn test_detached_survives(cgroup: bool) {
+            let Some(c) = owner_for_mode(cgroup) else {
+                return;
+            };
+            let handle = c.handle();
+            let dir = test_dir();
+            let args = dir.join("args");
+            let ready = dir.join("ready");
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg("echo \"$#\" > \"$ARGS\"; : > \"$READY\"; exec sleep 60")
+                .env("ARGS", &args)
+                .env("READY", &ready);
+            let (child, _) = c.spawn_detached(cmd).expect("spawn detached");
+            let mut cleanup = ChildCleanup(Some(child));
+            wait_ready(&ready);
             assert_eq!(
-                alive, 0,
-                "detached child (pid {det_pid}) should survive kill_all"
+                std::fs::read_to_string(&args)
+                    .expect("detached child arguments")
+                    .trim(),
+                "0",
+                "no argument appended"
             );
+            assert!(cleanup
+                .0
+                .as_mut()
+                .expect("detached child")
+                .try_wait()
+                .expect("try_wait detached child")
+                .is_none());
+            c.stop().expect("stop");
+            c.kill_all().expect("kill_all");
+            drop(c);
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(cleanup
+                .0
+                .as_mut()
+                .expect("detached child")
+                .try_wait()
+                .expect("try_wait detached child")
+                .is_none());
+
+            if let Some(handle) = handle {
+                let detached =
+                    std::path::PathBuf::from(format!("{handle}-detached-{}", std::process::id()));
+                kill_and_wait(cleanup.0.as_mut().expect("detached child"));
+                remove_cgroup_dir_with_retry(&detached, 20, Duration::from_millis(50));
+            } else {
+                kill_and_wait(cleanup.0.as_mut().expect("detached child"));
+            }
+            std::fs::remove_dir_all(dir).expect("remove test directory");
+        }
+
+        #[test]
+        fn a_detached_child_survives_stop_kill_and_drop_in_cgroup_mode() {
+            test_detached_survives(true);
+        }
+
+        #[test]
+        fn a_detached_child_survives_stop_kill_and_drop_in_process_group_mode() {
+            test_detached_survives(false);
+        }
+
+        #[test]
+        fn a_detached_spawn_that_cannot_create_its_group_fails() {
+            let tmp = test_dir();
+            let mut c = process_group_containment();
+            c.cgroup_dir = Some(tmp.join("gait-x"));
+            let blocked = tmp.join(format!("gait-x-detached-{}", std::process::id()));
+            std::fs::write(&blocked, b"not a cgroup").expect("write blocking file");
+            let mark = tmp.join("mark");
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(": > \"$MARK\"").env("MARK", &mark);
+            assert!(c.spawn_detached(cmd).is_err());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!mark.exists());
+            drop(c);
+            std::fs::remove_dir_all(tmp).expect("remove test directory");
+        }
+
+        #[test]
+        fn a_detached_spawn_that_cannot_enter_its_group_fails() {
+            let tmp = test_dir();
+            let mut c = process_group_containment();
+            c.cgroup_dir = Some(tmp.join("gait-x"));
+            let mark = tmp.join("mark");
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(": > \"$MARK\"").env("MARK", &mark);
+            assert!(c.spawn_detached(cmd).is_err());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!mark.exists());
+            drop(c);
+            std::fs::remove_dir_all(tmp).expect("remove test directory");
+        }
+
+        #[test]
+        fn drop_removes_empty_detached_groups_and_waits_for_no_live_peer() {
+            let Some(owner) = owner_for_mode(true) else {
+                return;
+            };
+            let handle = owner.handle().expect("cgroup handle");
+            let own_empty = std::path::PathBuf::from(format!("{handle}-detached-1"));
+            let other_empty = std::path::PathBuf::from(format!("{handle}0-detached-1"));
+            std::fs::create_dir(&own_empty).expect("create owned empty group");
+            std::fs::create_dir(&other_empty).expect("create peer empty group");
+
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            let (peer, _) = owner.spawn_detached(cmd).expect("spawn detached peer");
+            let mut cleanup = ChildCleanup(Some(peer));
+            let peer_group =
+                std::path::PathBuf::from(format!("{handle}-detached-{}", std::process::id()));
+            let started = Instant::now();
+            drop(owner);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "drop took {elapsed:?}"
+            );
+            assert!(cleanup
+                .0
+                .as_mut()
+                .expect("detached peer")
+                .try_wait()
+                .expect("try_wait detached peer")
+                .is_none());
+            assert!(peer_group.exists());
+            assert!(!own_empty.exists());
+            assert!(other_empty.exists());
+
+            kill_and_wait(cleanup.0.as_mut().expect("detached peer"));
+            remove_cgroup_dir_with_retry(&peer_group, 20, Duration::from_millis(50));
+            remove_cgroup_dir_with_retry(&other_empty, 20, Duration::from_millis(50));
         }
 
         /// Regression: two owner containments in ONE process (gait-acp hosts
@@ -2020,9 +1948,12 @@ mod linux {
             std::thread::sleep(Duration::from_millis(200));
             assert!(detached.try_wait().expect("detached wait").is_none());
             kill_and_wait(&mut detached);
-            if let Some(path) = child.detached_dir.lock().unwrap().clone() {
-                std::fs::remove_dir_all(path).ok();
-            }
+            let detached_path = std::path::PathBuf::from(format!(
+                "{}-detached-{}",
+                detached_base(std::path::Path::new(&owner_handle)).display(),
+                std::process::id()
+            ));
+            std::fs::remove_dir_all(detached_path).ok();
             std::fs::remove_dir_all(dir).ok();
         }
 
@@ -2172,12 +2103,11 @@ mod linux {
             let mut cmd = Command::new("sleep");
             cmd.arg("30");
             let (mut peer, _) = child.spawn_detached(cmd).expect("spawn detached peer");
-            let detached_dir = child
-                .detached_dir
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("detached directory");
+            let detached_dir = std::path::PathBuf::from(format!(
+                "{}-detached-{}",
+                detached_base(std::path::Path::new(&owner.handle().unwrap())).display(),
+                std::process::id()
+            ));
             let started = Instant::now();
             drop(child);
             assert!(
