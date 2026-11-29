@@ -275,7 +275,8 @@ impl Tool for ShellTool {
             .env("NO_COLOR", "1");
         crate::process::scope::configure_own_group(&mut cmd);
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // Open before the command can swap the name; truncate only once the command has started.
+        // Open before the command can swap the name; truncate only once the command has started
+        // and has been registered for a stop request.
         let mut out_file = tokio::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -286,13 +287,14 @@ impl Tool for ShellTool {
         let mut child = cmd
             .spawn()
             .map_err(|e| crate::tools::ToolError::Internal(e.into()))?;
-        out_file
-            .set_len(0)
-            .await
-            .map_err(|e| crate::tools::ToolError::Internal(e.into()))?;
         let child_pid = child.id().map(|p| p as i32).unwrap_or(0);
         let scope = crate::process::scope::Scope::from_leader_pid(child_pid);
         crate::process::scope::set_active(child_pid);
+        if let Err(e) = out_file.set_len(0).await {
+            scope.kill();
+            crate::process::scope::clear_active();
+            return Err(crate::tools::ToolError::Internal(e.into()));
+        }
 
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
