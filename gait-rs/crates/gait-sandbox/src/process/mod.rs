@@ -505,6 +505,7 @@ mod linux {
     static NEXT_CGROUP_ID: AtomicU64 = AtomicU64::new(0);
     const SUBAGENT_PREFIX: &str = "subagent-";
     const SUBAGENT_WORK: &str = "work";
+    const KILL_PASSES: usize = 100;
 
     // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -807,23 +808,56 @@ mod linux {
 
     fn kill_members(dir: &std::path::Path) {
         let self_pid = std::process::id() as i32;
-        let pids = cgroup_dirs(dir)
-            .into_iter()
-            .flat_map(|group| {
-                std::fs::read_to_string(group.join("cgroup.procs"))
+        kill_until_gone(
+            || {
+                cgroup_dirs(dir)
                     .into_iter()
-                    .flat_map(|contents| {
-                        contents
-                            .lines()
-                            .filter_map(|line| line.trim().parse::<i32>().ok())
-                            .collect::<Vec<_>>()
+                    .flat_map(|group| {
+                        std::fs::read_to_string(group.join("cgroup.procs"))
+                            .into_iter()
+                            .flat_map(|contents| {
+                                contents
+                                    .lines()
+                                    .filter_map(|line| line.trim().parse::<i32>().ok())
+                                    .collect::<Vec<_>>()
+                            })
                     })
-            })
-            .collect();
-        for pid in kill_order(pids, self_pid) {
-            unsafe {
+                    .collect()
+            },
+            |pid| unsafe {
                 libc::kill(pid, libc::SIGKILL);
+            },
+            self_pid,
+        );
+    }
+
+    /// Repeat because live members can create processes in already-read groups;
+    /// keep ourselves for last so cleanup can finish without killing the caller early.
+    fn kill_until_gone(
+        mut members: impl FnMut() -> Vec<i32>,
+        mut kill: impl FnMut(i32),
+        self_pid: i32,
+    ) {
+        let mut last_contains_self = false;
+        for pass in 0..KILL_PASSES {
+            let pids = members();
+            last_contains_self = pids.contains(&self_pid);
+            let mut killed = false;
+            for pid in kill_order(pids, self_pid) {
+                if pid != self_pid {
+                    kill(pid);
+                    killed = true;
+                }
             }
+            if !killed {
+                break;
+            }
+            if pass + 1 < KILL_PASSES {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if last_contains_self {
+            kill(self_pid);
         }
     }
 
@@ -1283,6 +1317,29 @@ mod linux {
             assert_eq!(kill_order(vec![11, 22, 33, 44], 33), vec![11, 22, 44, 33]);
             assert_eq!(kill_order(vec![11, 22, 44], 33), vec![11, 22, 44]);
             assert_eq!(kill_order(vec![11, 0, 22], 33), vec![11, 22]);
+        }
+
+        #[test]
+        fn the_kill_fallback_repeats_until_only_itself_remains() {
+            let mut reads = vec![vec![11, 33], vec![22, 33], vec![33]];
+            let mut killed = Vec::new();
+            kill_until_gone(|| reads.remove(0), |pid| killed.push(pid), 33);
+            assert_eq!(killed, vec![11, 22, 33]);
+
+            let mut reads = vec![vec![11], vec![]];
+            let mut killed = Vec::new();
+            kill_until_gone(|| reads.remove(0), |pid| killed.push(pid), 33);
+            assert_eq!(killed, vec![11]);
+        }
+
+        #[test]
+        fn the_kill_fallback_gives_up_and_still_kills_itself_last() {
+            let mut killed = Vec::new();
+            kill_until_gone(|| vec![11, 33], |pid| killed.push(pid), 33);
+            assert_eq!(killed.len(), KILL_PASSES + 1);
+            assert_eq!(killed.iter().filter(|&&pid| pid == 11).count(), KILL_PASSES);
+            assert_eq!(killed.iter().filter(|&&pid| pid == 33).count(), 1);
+            assert_eq!(killed.last(), Some(&33));
         }
 
         fn kill_and_wait(child: &mut Child) {
