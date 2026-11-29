@@ -17,7 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gait_auth::SubscriptionCredential;
 use gait_auth::signin::{SignInSecret, SignInTokens};
 use gait_proto::gait::log::v1::{event, payload, turn_result};
-use gait_proto::gait::sandbox::v1::{Append, Signal, Terminated, signal};
+use gait_proto::gait::sandbox::v1::{
+    Append, Impulse, OutputCaptureMode, Signal, Terminated, signal,
+};
 use gait_proto::wire::read_events;
 use identity_crypto::jwk_duo::GenerationService;
 use identity_crypto::{PrincipalId, PublicKeyDuo, SessionCredential, Timestamp};
@@ -605,6 +607,54 @@ fn b_cancelled_on_term_frames() -> Vec<u8> {
     [frame(&append), frame(&terminated)].concat()
 }
 
+fn b_tool_frames() -> (Vec<u8>, Vec<u8>) {
+    let impulse = Impulse {
+        tool: "write".into(),
+        args: Some(
+            serde_json::from_value(serde_json::json!({
+                "file_path": "new.txt",
+                "content": "made\n"
+            }))
+            .unwrap(),
+        ),
+        output_capture_mode: OutputCaptureMode::Returned as i32,
+        ..Default::default()
+    };
+    let tool = Signal {
+        corr_id: 1,
+        body: Some(signal::Body::Impulse(impulse)),
+    };
+    let ending = [
+        frame(&Signal {
+            corr_id: 0,
+            body: Some(signal::Body::Append(Append {
+                event: Some(gait_core::proto::envelope::mint(
+                    gait_core::proto::events::assistant_text("done".into()),
+                    None,
+                    gait_core::proto::envelope::EventScope::Step {
+                        run: 0,
+                        turn: 0,
+                        step: 0,
+                    },
+                )),
+            })),
+        }),
+        frame(&Signal {
+            corr_id: 0,
+            body: Some(signal::Body::Terminated(Terminated {
+                turn: Some(gait_proto::gait::sandbox::v1::FinalizedTurn {
+                    outcome: gait_proto::gait::sandbox::v1::FinalizedTurnOutcome::TextDone as i32,
+                    message: r#"{"done":{"message":"ok"}}"#.into(),
+                    ..Default::default()
+                }),
+                failed: false,
+            })),
+        }),
+    ]
+    .concat();
+    (frame(&tool), ending)
+}
+
 fn next_stdout_line(
     lines: &Receiver<String>,
     deadline: Instant,
@@ -630,7 +680,7 @@ fn next_stdout_line(
     }
 }
 
-fn start_client(run: &mut Run) -> ClientIo {
+fn start_client_impl(run: &mut Run, fs_capability: bool) -> ClientIo {
     let stdin = run.child.stdin.take().unwrap();
     let stdout = run.child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
@@ -640,7 +690,11 @@ fn start_client(run: &mut Run) -> ClientIo {
         }
     });
     let mut client = ClientIo { stdin, lines: rx };
-    let initialize = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}}"#;
+    let initialize = if fs_capability {
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}},"fs":{"readTextFile":true,"writeTextFile":true}}}}"#
+    } else {
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}}"#
+    };
     writeln!(client.stdin, "{initialize}").unwrap();
     client.stdin.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -652,6 +706,14 @@ fn start_client(run: &mut Run) -> ClientIo {
         }
     }
     client
+}
+
+fn start_client(run: &mut Run) -> ClientIo {
+    start_client_impl(run, false)
+}
+
+fn start_client_with_fs(run: &mut Run) -> ClientIo {
+    start_client_impl(run, true)
 }
 
 fn new_session(run: &Run, client: &mut ClientIo, id: i64, repo: &Path) -> String {
@@ -752,6 +814,124 @@ fn assert_b_has_no_cancel(gait_b: &Path, session_b: &str) {
     }
     assert!(!log.contains("cancellationSignal"), "{log}");
     assert!(!log.contains("runCancelled"), "{log}");
+}
+
+fn assert_held_exit_did_no_file_work(run: &Run, lines: &Receiver<String>, session_b: &str) {
+    while let Ok(line) = lines.try_recv() {
+        let value: Value = serde_json::from_str(&line).unwrap();
+        if value
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|method| method.starts_with("fs/"))
+        {
+            panic!("held exit sent a file request: {line}");
+        }
+        assert_ne!(
+            value.get("id"),
+            Some(&serde_json::json!(11)),
+            "held exit completed B's request: {line}"
+        );
+    }
+    assert!(
+        !run.gait_b.join("mock_feedback").exists(),
+        "mock feedback was written"
+    );
+    let path = gait_state::session::live::log_path(&run.gait_b, session_b);
+    let events = read_events(&path).unwrap();
+    assert!(
+        events.iter().all(|event| !matches!(
+            event.body.as_ref(),
+            Some(event::Body::Payload(payload))
+                if matches!(payload.kind, Some(payload::Kind::TurnResult(_)))
+        )),
+        "B recorded a TurnResult"
+    );
+    assert_eq!(
+        gait_acp::last_turn::last_turn_over(&events, &["m2".to_string()]),
+        gait_acp::last_turn::LastTurn::Unserved(None)
+    );
+    assert_b_has_no_cancel(&run.gait_b, session_b);
+}
+
+fn wait_for_mock_pid(run: &mut Run) {
+    let pid_path = run.gait_b.join("mock_pid");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pid_path.exists() {
+        assert!(Instant::now() < deadline, "mock brain did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    run.brain_pid = Some(
+        fs::read_to_string(pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap(),
+    );
+}
+
+fn install_tool_fixture(run: &Run) {
+    let (tool, ending) = b_tool_frames();
+    fs::write(run.gait_b.join("mock_tool_after_stop"), "").unwrap();
+    fs::write(run.gait_b.join("mock_tool.bin"), tool).unwrap();
+    fs::write(run.gait_b.join("mock_frames_after_tool.bin"), ending).unwrap();
+}
+
+#[test]
+#[serial]
+fn a_held_exit_sends_no_file_request_for_a_later_tool() {
+    let mut run = Run::start_with_b(Some(Vec::new()), None);
+    install_tool_fixture(&run);
+    let mut client = start_client_with_fs(&mut run);
+    let session_b = new_session(&run, &mut client, 10, &run.repo_b);
+    prompt(&run, &mut client, 11, &session_b, "m2", 1);
+    wait_for_mock_pid(&mut run);
+    let session_a = start_a_sign_in_refresh(&mut run, &mut client);
+    unsafe {
+        libc::kill(run.child.id() as i32, libc::SIGTERM);
+    }
+    thread::sleep(Duration::from_millis(500));
+    fs::write(run.gait_b.join("mock_go"), "").unwrap();
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "gait-acp exited while the refresh request was in flight; stderr: {}",
+        fs::read_to_string(&run.stderr).unwrap_or_default()
+    );
+    assert!(!run.gait_b.join("mock_feedback").exists());
+    run.proxy.release.send(()).unwrap();
+    let ClientIo { stdin, lines } = client;
+    drop(stdin);
+    run.finish_refresh(&session_a);
+    assert_held_exit_did_no_file_work(&run, &lines, &session_b);
+}
+
+#[test]
+#[serial]
+fn a_held_exit_reports_no_failure_for_a_read_in_flight() {
+    let mut run = Run::start_with_b(Some(Vec::new()), None);
+    install_tool_fixture(&run);
+    fs::write(run.gait_b.join("mock_go"), "").unwrap();
+    let mut client = start_client_with_fs(&mut run);
+    let session_b = new_session(&run, &mut client, 10, &run.repo_b);
+    prompt(&run, &mut client, 11, &session_b, "m2", 1);
+    wait_for_message(&client, "fs/read_text_file", &run.stderr);
+    wait_for_mock_pid(&mut run);
+    let session_a = start_a_sign_in_refresh(&mut run, &mut client);
+    unsafe {
+        libc::kill(run.child.id() as i32, libc::SIGTERM);
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "gait-acp exited while the refresh request was in flight; stderr: {}",
+        fs::read_to_string(&run.stderr).unwrap_or_default()
+    );
+    assert!(!run.gait_b.join("mock_feedback").exists());
+    run.proxy.release.send(()).unwrap();
+    let ClientIo { stdin, lines } = client;
+    drop(stdin);
+    run.finish_refresh(&session_a);
+    assert_held_exit_did_no_file_work(&run, &lines, &session_b);
 }
 
 #[test]
