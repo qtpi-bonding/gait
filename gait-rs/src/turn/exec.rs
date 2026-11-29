@@ -3,6 +3,7 @@
 //! the `parse` / `curate_prompt` / hook-based rewrite that happens before the
 //! model sees the result on the next turn.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use grep_regex::RegexMatcher;
@@ -225,6 +226,46 @@ fn unarchived_result_text(value: &serde_json::Value) -> String {
     }
 }
 
+/// Archive a brain-side tool result through the spine.
+async fn archive_through_spine(
+    writer: &crate::turn::nerve::NerveWriter,
+    tool_name: &str,
+    value: serde_json::Value,
+    gait_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<(serde_json::Value, crate::tools::FullOutput)> {
+    let value = crate::turn::synapse::RelaySynapse {
+        writer: writer.clone(),
+    }
+    .archive_output(tool_name, value)
+    .await
+    .map_err(anyhow::Error::from)?;
+    let full_output = crate::tools::full_output_ref_from_value(&value, gait_dir, session_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "archived tool result missing a valid full-output reference: {}",
+                unarchived_result_text(&value)
+            )
+        })?;
+    Ok((value, full_output))
+}
+
+/// Archive a failed call's text: through the spine if there is one, else here.
+async fn archive_error_output(
+    relay: Option<&crate::turn::nerve::NerveWriter>,
+    tool_name: &str,
+    value: serde_json::Value,
+    gait_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<(serde_json::Value, crate::tools::FullOutput)> {
+    if let Some(writer) = relay {
+        archive_through_spine(writer, tool_name, value, gait_dir, session_id).await
+    } else {
+        crate::tools::ensure_archived_model_value(value, gait_dir, session_id, tool_name)
+            .map_err(Into::into)
+    }
+}
+
 /// Execute one tool call: emit ToolCall event, run the tool, emit ToolResult event.
 /// Used identically by the normal execution loop and the permission-resume path.
 /// Does NOT handle output/mcp/skill special tools — those are never gated.
@@ -307,19 +348,14 @@ pub(super) async fn execute_tool_call(
                         // the brain. Send their completed value to the spine so
                         // every successful tool still crosses the same full-output
                         // archive and model-facing boundary.
-                        let v = crate::turn::synapse::RelaySynapse {
-                            writer: relay.expect("guarded by relay.is_some()").clone(),
-                        }
-                        .archive_output(&tc.tool_name, v)
+                        let (v, full_output) = archive_through_spine(
+                            relay.expect("guarded by relay.is_some()"),
+                            &tc.tool_name,
+                            v,
+                            gait_dir,
+                            session_id,
+                        )
                         .await?;
-                        let full_output =
-                            crate::tools::full_output_ref_from_value(&v, gait_dir, session_id)
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                "archived tool result missing a valid full-output reference: {}",
-                                unarchived_result_text(&v)
-                            )
-                                })?;
                         (v, Some(full_output))
                     };
                     // Process-tool shape (set by shell today): unwrap to model-facing
@@ -354,25 +390,51 @@ pub(super) async fn execute_tool_call(
                         Some(tool_error) => tool_error.model_text(&tc.tool_name),
                         None => format!("error: {e}"),
                     };
-                    let value = serde_json::Value::String(text);
-                    let (value, full_output) = if relay.is_none() {
-                        let (value, full_output) = crate::tools::ensure_archived_model_value(
+                    let value = serde_json::Value::String(text.clone());
+                    let duration = Some(pbjson_types::Duration {
+                        seconds: outer_started.elapsed().as_secs() as i64,
+                        nanos: outer_started.elapsed().subsec_nanos() as i32,
+                    });
+                    let archivable =
+                        e.downcast_ref::<crate::tools::ToolError>()
+                            .is_some_and(|error| {
+                                matches!(
+                                    error,
+                                    crate::tools::ToolError::Execute(_)
+                                        | crate::tools::ToolError::InvalidParams(_)
+                                )
+                            });
+                    let large = text.len() > crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES;
+                    // Errors are tool output. Without a relay all are archived here; with one the
+                    // spine archives an oversized brain-side failure, and everything else
+                    // (including transport failures) stays local.
+                    let (value, full_output) = if relay.is_none() || (archivable && large) {
+                        match archive_error_output(
+                            relay,
+                            &tc.tool_name,
                             value,
                             gait_dir,
                             session_id,
-                            &tc.tool_name,
-                        )?;
-                        (value, Some(full_output))
+                        )
+                        .await
+                        {
+                            Ok((value, full_output)) => (value, Some(full_output)),
+                            Err(_) => {
+                                let prefix_bytes = approval_prefix
+                                    .as_ref()
+                                    .map_or(0, |prefix| prefix.len() + 1);
+                                let budget = crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES
+                                    .saturating_sub(prefix_bytes);
+                                let bounded = crate::tools::text_head_tail(&text, budget);
+                                (serde_json::Value::String(bounded), None)
+                            }
+                        }
                     } else {
-                        // Relay failures are transport failures, not tool output.
                         (value, None)
                     };
                     (
                         value.as_str().unwrap_or_default().to_string(),
-                        Some(pbjson_types::Duration {
-                            seconds: outer_started.elapsed().as_secs() as i64,
-                            nanos: outer_started.elapsed().subsec_nanos() as i32,
-                        }),
+                        duration,
                         None,
                         None,
                         full_output,
@@ -1094,6 +1156,394 @@ mod synapse_routing_tests {
         ) -> Result<serde_json::Value, crate::tools::ToolError> {
             Err(crate::tools::ToolError::Execute("probe failed".into()))
         }
+    }
+
+    struct ChosenErrorTool {
+        kind: ChosenErrorKind,
+        text: String,
+    }
+
+    enum ChosenErrorKind {
+        Execute,
+        InvalidParams,
+        Internal,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for ChosenErrorTool {
+        fn name(&self) -> &str {
+            "chosen_error"
+        }
+
+        fn description(&self) -> &str {
+            "test tool"
+        }
+
+        fn parameters(&self) -> &serde_json::Value {
+            static PARAMETERS: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            PARAMETERS.get_or_init(|| serde_json::json!({"type":"object"}))
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _rec: &dyn crate::types::Rec,
+        ) -> Result<serde_json::Value, crate::tools::ToolError> {
+            let error = match self.kind {
+                ChosenErrorKind::Execute => crate::tools::ToolError::Execute(self.text.clone()),
+                ChosenErrorKind::InvalidParams => {
+                    crate::tools::ToolError::InvalidParams(self.text.clone())
+                }
+                ChosenErrorKind::Internal => {
+                    crate::tools::ToolError::Internal(anyhow::anyhow!(self.text.clone()))
+                }
+            };
+            Err(error)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ArchiveReply {
+        Archive,
+        Failure,
+        Closed,
+    }
+
+    async fn test_spine(
+        gait_dir: std::path::PathBuf,
+        session_id: String,
+        reply: ArchiveReply,
+    ) -> (
+        crate::turn::nerve::NerveWriter,
+        tokio::sync::mpsc::UnboundedReceiver<gait_proto::gait::sandbox::v1::signal::Body>,
+    ) {
+        use gait_proto::gait::sandbox::v1::{signal, Feedback};
+        let (brain_read, spine_write) = tokio::io::duplex(8192);
+        let (spine_read, brain_write) = tokio::io::duplex(8192);
+        let (writer, handle) = crate::turn::nerve::start_nerve(brain_read, brain_write);
+        let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        if matches!(reply, ArchiveReply::Closed) {
+            drop(spine_read);
+            drop(spine_write);
+            drop(handle);
+            return (writer, seen_rx);
+        }
+        tokio::spawn(async move {
+            let _nerve_handle = handle;
+            let mut reader = spine_read;
+            let mut writer = spine_write;
+            let request = crate::turn::nerve::read_signal(&mut reader).await.unwrap();
+            let body = request.body.unwrap();
+            seen_tx.send(body.clone()).unwrap();
+            let signal::Body::ArchiveOutput(archive) = body else {
+                panic!("test expected ArchiveOutput");
+            };
+            let result = match reply {
+                ArchiveReply::Archive => {
+                    let value = serde_json::to_value(archive.result.unwrap()).unwrap();
+                    let (bounded, _) = crate::tools::ensure_archived_model_value(
+                        value,
+                        &gait_dir,
+                        &session_id,
+                        &archive.tool,
+                    )
+                    .unwrap();
+                    serde_json::from_value(bounded).unwrap()
+                }
+                ArchiveReply::Failure => pbjson_types::Value {
+                    kind: Some(pbjson_types::value::Kind::StringValue(
+                        "failed to archive tool output: disk full".into(),
+                    )),
+                },
+                ArchiveReply::Closed => unreachable!(),
+            };
+            let response = gait_proto::gait::sandbox::v1::Signal {
+                corr_id: request.corr_id,
+                body: Some(signal::Body::Feedback(Feedback {
+                    result: Some(result),
+                    ..Default::default()
+                })),
+            };
+            crate::turn::nerve::write_signal(&mut writer, &response)
+                .await
+                .unwrap();
+        });
+        (writer, seen_rx)
+    }
+
+    fn large_error() -> String {
+        format!(
+            "HEAD {} TAIL",
+            "filler ".repeat(crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES * 3)
+        )
+    }
+
+    fn expected_model_text(kind: &ChosenErrorKind, text: &str) -> String {
+        match kind {
+            ChosenErrorKind::InvalidParams => format!(
+                "error: invalid arguments for `chosen_error`: {text} — fix the arguments to \
+                 match the tool's parameter schema and retry"
+            ),
+            ChosenErrorKind::Execute | ChosenErrorKind::Internal => format!("error: {text}"),
+        }
+    }
+
+    async fn call_chosen(
+        kind: ChosenErrorKind,
+        text: String,
+        relay: Option<&crate::turn::nerve::NerveWriter>,
+        gait_dir: &std::path::Path,
+        approval: Option<String>,
+        id: &str,
+    ) -> (ToolExecResult, Vec<crate::proto::gait::log::v1::Event>) {
+        let recorder = crate::proto::Recorder::buffering();
+        let call = ToolCall {
+            tool_call_id: id.into(),
+            tool_name: "chosen_error".into(),
+            args: serde_json::json!({}),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            execute_tool_call(
+                &call,
+                &[Arc::new(ChosenErrorTool { kind, text })],
+                &recorder,
+                approval,
+                gait_dir,
+                gait_dir,
+                id,
+                false,
+                relay,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let events = recorder.take_buffer();
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn a_large_brain_tool_error_is_archived_through_the_spine() {
+        let root = tempdir().unwrap();
+        for (index, (kind, text)) in [
+            (ChosenErrorKind::Execute, large_error()),
+            (ChosenErrorKind::InvalidParams, large_error()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let session = format!("archive-{index}");
+            let (writer, mut seen) = test_spine(
+                root.path().to_path_buf(),
+                session.clone(),
+                ArchiveReply::Archive,
+            )
+            .await;
+            let expected = expected_model_text(&kind, &text);
+            let (result, events) =
+                call_chosen(kind, text, Some(&writer), root.path(), None, &session).await;
+            let output = result.result.result.as_str().unwrap();
+            assert!(
+                output.len() <= crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES,
+                "length {}",
+                output.len()
+            );
+            assert!(output.starts_with("[Tool output truncated by Gait: original was "));
+            assert!(output.contains("\n\nerror:"));
+            assert!(output.contains("HEAD") && output.contains("TAIL"));
+            assert!(result.full_output.is_some());
+            let full = result.full_output.unwrap();
+            assert_eq!(std::fs::read_to_string(full.path).unwrap(), expected);
+            assert!(output.ends_with(']'));
+            assert!(seen.recv().await.is_some());
+            assert!(seen.try_recv().is_err());
+            assert!(events.iter().any(|event| {
+                matches!(
+                    crate::turn::event_kind(event),
+                    Some(crate::proto::gait::log::v1::payload::Kind::ToolResult(result))
+                        if result.output == output
+                )
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_brain_tool_error_within_the_limit_is_unchanged() {
+        let root = tempdir().unwrap();
+        for (index, text) in vec![
+            "short".to_string(),
+            "x".repeat(crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES - "error: ".len()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (writer, mut seen) = test_spine(
+                root.path().to_path_buf(),
+                format!("small-{index}"),
+                ArchiveReply::Archive,
+            )
+            .await;
+            let (result, _events) = call_chosen(
+                ChosenErrorKind::Execute,
+                text.clone(),
+                Some(&writer),
+                root.path(),
+                None,
+                &format!("small-{index}"),
+            )
+            .await;
+            assert_eq!(
+                result.result.result.as_str().unwrap(),
+                format!("error: {text}")
+            );
+            assert!(result.full_output.is_none());
+            assert!(seen.try_recv().is_err());
+        }
+        let text = "x".repeat(crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES - "error: ".len() + 1);
+        let (writer, mut seen) = test_spine(
+            root.path().to_path_buf(),
+            "small-large".into(),
+            ArchiveReply::Archive,
+        )
+        .await;
+        let (result, _events) = call_chosen(
+            ChosenErrorKind::Execute,
+            text,
+            Some(&writer),
+            root.path(),
+            None,
+            "small-large",
+        )
+        .await;
+        assert!(result.full_output.is_some());
+        assert!(seen.recv().await.is_some());
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_large_transport_failure_stays_local() {
+        let root = tempdir().unwrap();
+        let text = large_error();
+        let expected = format!("error: internal tool error: {text}");
+        let (writer, mut seen) = test_spine(
+            root.path().to_path_buf(),
+            "transport".into(),
+            ArchiveReply::Archive,
+        )
+        .await;
+        let (result, _events) = call_chosen(
+            ChosenErrorKind::Internal,
+            text,
+            Some(&writer),
+            root.path(),
+            None,
+            "transport",
+        )
+        .await;
+        assert_eq!(result.result.result.as_str().unwrap(), expected);
+        assert!(result.full_output.is_none());
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_error_archive_gives_a_bounded_text() {
+        let root = tempdir().unwrap();
+        for (index, approval) in [None, Some("[User approved once.]".into())]
+            .into_iter()
+            .enumerate()
+        {
+            let (writer, mut seen) = test_spine(
+                root.path().to_path_buf(),
+                format!("fail-{index}"),
+                ArchiveReply::Failure,
+            )
+            .await;
+            let (result, _events) = call_chosen(
+                ChosenErrorKind::Execute,
+                large_error(),
+                Some(&writer),
+                root.path(),
+                approval.clone(),
+                &format!("fail-{index}"),
+            )
+            .await;
+            let output = result.result.result.as_str().unwrap();
+            assert!(
+                output.len() <= crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES,
+                "length {}",
+                output.len()
+            );
+            assert!(output.contains("HEAD") && output.contains("TAIL"));
+            if let Some(prefix) = approval {
+                assert!(output.starts_with(&prefix));
+            }
+            assert!(result.full_output.is_none());
+            assert!(seen.recv().await.is_some());
+        }
+        let (writer, _seen) = test_spine(
+            root.path().to_path_buf(),
+            "closed".into(),
+            ArchiveReply::Closed,
+        )
+        .await;
+        let (result, _events) = call_chosen(
+            ChosenErrorKind::Execute,
+            large_error(),
+            Some(&writer),
+            root.path(),
+            None,
+            "closed",
+        )
+        .await;
+        let output = result.result.result.as_str().unwrap();
+        assert!(
+            output.len() <= crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES,
+            "length {}",
+            output.len()
+        );
+        assert!(output.contains("HEAD") && output.contains("TAIL"));
+        assert!(result.full_output.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_local_error_archive_gives_a_bounded_text() {
+        let root = tempdir().unwrap();
+        let file = root.path().join("not-a-directory");
+        std::fs::write(&file, "x").unwrap();
+        let (result, _events) = call_chosen(
+            ChosenErrorKind::Execute,
+            large_error(),
+            None,
+            &file,
+            None,
+            "local-fail",
+        )
+        .await;
+        let output = result.result.result.as_str().unwrap();
+        assert!(
+            output.len() <= crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES,
+            "length {}",
+            output.len()
+        );
+        assert!(output.contains("HEAD") && output.contains("TAIL"));
+    }
+
+    #[tokio::test]
+    async fn a_small_error_without_a_relay_keeps_its_footer() {
+        let root = tempdir().unwrap();
+        let (result, _events) = call_chosen(
+            ChosenErrorKind::Execute,
+            "short".into(),
+            None,
+            root.path(),
+            None,
+            "small-local",
+        )
+        .await;
+        let output = result.result.result.as_str().unwrap();
+        assert!(output.starts_with("error: short\n\n[full output: "));
+        assert!(result.full_output.is_some());
     }
 
     struct NamedTool {

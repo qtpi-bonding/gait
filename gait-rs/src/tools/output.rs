@@ -225,7 +225,7 @@ fn read_full_output_preview(full_output: &FullOutput, budget: usize) -> std::io:
     Ok(preview)
 }
 
-fn text_head_tail(text: &str, budget: usize) -> String {
+pub(crate) fn text_head_tail(text: &str, budget: usize) -> String {
     if text.len() <= budget {
         return text.to_string();
     }
