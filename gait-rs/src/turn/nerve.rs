@@ -322,6 +322,49 @@ mod tests {
         assert_eq!(received, request);
     }
 
+    /// A call dropped while its frame is half written (a failed sibling in
+    /// `Promise.all`, a script timeout) must not corrupt the pipe.
+    #[tokio::test]
+    async fn a_send_cancelled_mid_frame_does_not_break_the_next_one() {
+        let (brain_read, _spine_write) = tokio::io::duplex(4096);
+        // Room for part of a frame only: the first send blocks inside it.
+        let (mut spine_read, brain_write) = tokio::io::duplex(4);
+        let (writer, _handle) = start_nerve(brain_read, brain_write);
+        let request = |tool: String| Signal {
+            corr_id: writer.alloc_corr_id(),
+            body: Some(signal::Body::Impulse(Impulse {
+                tool,
+                ..Default::default()
+            })),
+        };
+        let first = request("x".repeat(64));
+        let second = request("read".into());
+
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            writer.send_and_register(&first),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the first send should still be mid-frame"
+        );
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let (sent, frames) = tokio::join!(writer.send_and_register(&second), async {
+                let a = read_signal(&mut spine_read).await?;
+                let b = read_signal(&mut spine_read).await?;
+                anyhow::Ok((a, b))
+            });
+            sent.unwrap();
+            frames
+        })
+        .await
+        .expect("the next call never arrived")
+        .expect("the pipe is corrupt");
+        assert_eq!(received, (first, second));
+    }
+
     /// Verify that two responses arriving OUT of order are correctly demuxed by
     /// the reader task via `start_nerve` + `NerveWriter::send_and_register`.
     #[tokio::test]
