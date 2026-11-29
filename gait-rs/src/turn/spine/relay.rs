@@ -733,7 +733,6 @@ async fn relay_brain_turn_inner(
     // SessionStart write above ran, so `events` is complete.
     let sent = async {
         use crate::proto::gait::sandbox::v1::{signal, BrainInit, GitStatus, Signal};
-        use tokio::io::AsyncWriteExt;
         let cfg = crate::config::load_config(gait_dir);
         let config_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
         let head_hash = repos.codebase.head_hash(codebase).unwrap_or_default();
@@ -761,7 +760,6 @@ async fn relay_brain_turn_inner(
         };
         let mut w = child_stdin.lock().await;
         nerve::write_signal(&mut *w, &sig).await?;
-        w.flush().await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;

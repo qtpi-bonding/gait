@@ -24,7 +24,8 @@ const NERVE_VERSION: u8 = 1;
 /// reaches the Nerve, but keep malformed lengths from allocating without limit.
 const MAX_NERVE_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
-/// Write one `Signal` as a length-prefixed binary protobuf frame.
+/// Write one `Signal` as a length-prefixed binary protobuf frame and flush it:
+/// the writer may be buffered, and the peer waits for the whole frame.
 ///
 /// Format: `[NERVE_VERSION: u8][len: u32 BE][Signal bytes]`.
 pub async fn write_signal<W: AsyncWriteExt + Unpin>(
@@ -36,6 +37,7 @@ pub async fn write_signal<W: AsyncWriteExt + Unpin>(
     w.write_u8(NERVE_VERSION).await.context("write version")?;
     w.write_u32(len).await.context("write len")?;
     w.write_all(&bytes).await.context("write signal bytes")?;
+    w.flush().await.context("flush nerve")?;
     Ok(())
 }
 
@@ -171,9 +173,7 @@ impl NerveWriter {
     /// Write a one-way signal that does NOT expect a reply (e.g. `Append`).
     pub async fn send_one_way(&self, signal: &Signal) -> anyhow::Result<()> {
         let mut w = self.inner.lock().await;
-        write_signal(&mut *w, signal).await?;
-        w.flush().await.context("flush nerve")?;
-        Ok(())
+        write_signal(&mut *w, signal).await
     }
 }
 

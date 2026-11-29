@@ -94,8 +94,6 @@ pub(super) async fn reply_feedback(
     };
     let mut w = writer.lock().await;
     crate::turn::nerve::write_signal(&mut *w, &resp).await.ok();
-    use tokio::io::AsyncWriteExt;
-    w.flush().await.ok();
 }
 
 #[cfg(test)]
