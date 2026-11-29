@@ -29,6 +29,28 @@ use gait_proto::gait::sandbox::v1::{
 
 const INTERRUPT_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
+async fn wait_interrupt_grace(
+    original_parent: i32,
+    parent: impl Fn() -> i32,
+    grace: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        if parent() != original_parent {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep(std::cmp::min(
+            std::time::Duration::from_millis(20),
+            deadline - now,
+        ))
+        .await;
+    }
+}
+
 // `brain_scope()` now lives in `gait-sandbox::sandbox` (re-exported at the crate
 // root as `crate::sandbox::brain_scope`) — it constructs a `SandboxScope`, so it
 // belongs in `sandbox`, not here.
@@ -129,6 +151,8 @@ pub struct BrainConfig {
 /// 5. Call `turn::run_turn`.
 /// 6. Send Terminated signal to the spine.
 pub async fn run_brain(config: BrainConfig, gait_dir: PathBuf, codebase_path: PathBuf) {
+    // SAFETY: getppid only reads this process's parent PID.
+    let original_parent = unsafe { libc::getppid() };
     let cancel = tokio_util::sync::CancellationToken::new();
     #[cfg(unix)]
     {
@@ -138,7 +162,15 @@ pub async fn run_brain(config: BrainConfig, gait_dir: PathBuf, codebase_path: Pa
             tokio::spawn(async move {
                 interrupt.recv().await;
                 interrupt_cancel.cancel();
-                tokio::time::sleep(INTERRUPT_EXIT_GRACE).await;
+                wait_interrupt_grace(
+                    original_parent,
+                    || {
+                        // SAFETY: getppid only reads this process's parent PID.
+                        unsafe { libc::getppid() }
+                    },
+                    INTERRUPT_EXIT_GRACE,
+                )
+                .await;
                 std::process::exit(130);
             });
         }
@@ -641,8 +673,44 @@ fn parse_bootstrap_credential(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
     use crate::proto::gait::log::v1::{payload, stream_item, StreamItem};
     use gait_proto::gait::sandbox::v1::{signal, Signal, Terminated};
+
+    #[tokio::test]
+    async fn interrupt_grace_ends_at_once_without_a_parent() {
+        let started = Instant::now();
+        super::wait_interrupt_grace(123, || 456, Duration::from_secs(30)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn interrupt_grace_is_waited_while_the_parent_lives() {
+        let started = Instant::now();
+        super::wait_interrupt_grace(123, || 123, Duration::from_millis(200)).await;
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn interrupt_grace_ends_when_the_parent_changes() {
+        let calls = AtomicUsize::new(0);
+        let started = Instant::now();
+        super::wait_interrupt_grace(
+            123,
+            || {
+                if calls.fetch_add(1, Ordering::Relaxed) < 3 {
+                    123
+                } else {
+                    456
+                }
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn brain_init_seeds_identity_and_config() {

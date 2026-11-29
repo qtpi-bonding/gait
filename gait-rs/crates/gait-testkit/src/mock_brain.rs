@@ -45,6 +45,21 @@ pub fn run() {
     let dir = std::path::PathBuf::from(dir);
 
     #[cfg(unix)]
+    if dir.join("mock_report_sigint").exists() {
+        let mut action = unsafe {
+            // SAFETY: querying the current SIGINT disposition with a null new action is read-only.
+            std::mem::zeroed::<libc::sigaction>()
+        };
+        unsafe {
+            // SAFETY: action is valid storage and the new action pointer is null, so no handler is installed.
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut action);
+        }
+        let ignored = action.sa_sigaction == libc::SIG_IGN;
+        std::fs::write(dir.join("mock_sigint_ignored"), ignored.to_string())
+            .expect("mock_brain: could not report SIGINT disposition");
+    }
+
+    #[cfg(unix)]
     if dir.join("mock_ignore_term").exists() {
         unsafe {
             // SAFETY: installing SIG_IGN for this test-only child is intentional.

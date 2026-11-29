@@ -9,6 +9,52 @@ use gait_proto::gait::sandbox::v1::{signal, Append, Diagnostic, Signal};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+fn process_ignores_sigint() -> bool {
+    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    unsafe {
+        // SAFETY: querying the current SIGINT disposition with a null new action is read-only.
+        libc::sigaction(libc::SIGINT, std::ptr::null(), &mut action);
+    }
+    action.sa_sigaction == libc::SIG_IGN
+}
+
+#[cfg(unix)]
+async fn run_one_without_cascade(
+    gait_dir: &Path,
+    session_id: &str,
+    signals: &[Signal],
+) -> (gait_core::embed::RecordingSink, Calls) {
+    write_frames(gait_dir, signals);
+    let mock = std::path::PathBuf::from(env!("CARGO_BIN_EXE_mock_brain"));
+    let calls = Calls::default();
+    let session = std::sync::Arc::new(Session {
+        id: session_id.into(),
+        gait_dir: gait_dir.to_path_buf(),
+        codebase_path: gait_dir.to_path_buf(),
+        assigned_by: None,
+        repos: mock_repos(&calls),
+    });
+    let mut sink = gait_core::embed::RecordingSink::default();
+    let mut driver = MockDriver {
+        codebase: gait_dir.to_path_buf(),
+        gait_bin: mock,
+    };
+    let source = ArgSource::new(None);
+    run_loop(
+        source,
+        &mut sink,
+        session,
+        gait_dir,
+        session_id,
+        &mut driver,
+        None,
+    )
+    .await
+    .expect("run_loop");
+    (sink, calls)
+}
+
 struct DurableStopSource {
     start: Option<TurnStart>,
 }
@@ -84,6 +130,27 @@ fn diagnostic_ping() -> Signal {
             elapsed_ms: 100,
         })),
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_brain_ignores_sigint_only_when_a_stop_can_reach_it() {
+    let with_cascade = tempfile::tempdir().unwrap();
+    std::fs::write(with_cascade.path().join("mock_report_sigint"), b"").unwrap();
+    let cascade = CascadeKillHandle::new();
+    run_one_with_cascade(with_cascade.path(), "sigint-cascade", &[], &cascade).await;
+    assert_eq!(
+        std::fs::read_to_string(with_cascade.path().join("mock_sigint_ignored")).unwrap(),
+        "true"
+    );
+
+    let without_cascade = tempfile::tempdir().unwrap();
+    std::fs::write(without_cascade.path().join("mock_report_sigint"), b"").unwrap();
+    run_one_without_cascade(without_cascade.path(), "sigint-no-cascade", &[]).await;
+    assert_eq!(
+        std::fs::read_to_string(without_cascade.path().join("mock_sigint_ignored")).unwrap(),
+        process_ignores_sigint().to_string()
+    );
 }
 
 fn wait_then_kill(
