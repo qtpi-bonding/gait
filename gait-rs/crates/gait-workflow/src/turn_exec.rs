@@ -127,7 +127,9 @@ pub(crate) async fn drive_turn(
 ) -> anyhow::Result<TurnOutcome> {
     let session_id = opts.session_id.clone();
     let mut sink = crate::capturing_sink::CapturingSink::new(frames);
-    let outcome = gait_turn_runner::run_single_prompt(opts, Some(task), &mut sink).await?;
+    let outcome = gait_turn_runner::run_single_prompt(opts, Some(task), &mut sink)
+        .await
+        .map_err(wrap_config_error)?;
     // A failed turn is an error, so `retry` and `onFail` apply to it.
     if outcome.exit_code.is_some_and(|code| code != 0) {
         anyhow::bail!("turn failed: {}", outcome.text.unwrap_or_default());
@@ -138,6 +140,16 @@ pub(crate) async fn drive_turn(
         json: outcome.json,
         session_id: Some(session_id),
     })
+}
+
+fn wrap_config_error(error: anyhow::Error) -> anyhow::Error {
+    if coded_error::facts_anyhow(&error).code == "gait.config.invalid" {
+        // The workflow log records only this display text, while context keeps the coded cause.
+        let message = error.to_string();
+        error.context(format!("gait.config.invalid: {message}"))
+    } else {
+        error
+    }
 }
 
 // ── Scripted fake (public, for tests and dry-run paths) ────────────────────
@@ -274,5 +286,40 @@ impl TurnExecutor for Box<dyn TurnExecutor> {
         frames: tokio::sync::mpsc::UnboundedSender<gait_core::embed::SinkFrame>,
     ) {
         (**self).attach_output(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_config_error;
+
+    fn wrapped(error: anyhow::Error) -> anyhow::Error {
+        wrap_config_error(error)
+    }
+
+    #[test]
+    fn invalid_config_is_visible_without_losing_its_code() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gait.jsonc"), "{").unwrap();
+        let error = gait_core::config::load_config_with(
+            dir.path(),
+            gait_core::config::ConfigLoadPolicy::Strict,
+        )
+        .unwrap_err();
+
+        let wrapped = wrapped(error);
+        let text = wrapped.to_string();
+        assert!(text.contains("gait.config.invalid"));
+        assert!(text.contains("gait.jsonc"));
+        assert_eq!(
+            coded_error::facts_anyhow(&wrapped).code,
+            "gait.config.invalid"
+        );
+    }
+
+    #[test]
+    fn uncoded_error_is_unchanged() {
+        let error = anyhow::anyhow!("plain error");
+        assert_eq!(wrapped(error).to_string(), "plain error");
     }
 }
