@@ -258,7 +258,7 @@ pub async fn cmd_run(
     // defaulting. CLI args layered on top still take precedence below.
     let loaded =
         gait_core::config::load_config_with(&gait_dir, gait_core::config::ConfigLoadPolicy::Strict)
-            .map_err(|e| CliError::invalid_input(format!("[gait] {e}")))?;
+            .map_err(|e| CliError::failed_with("[gait] error", e))?;
     let config = apply_cli_overrides(loaded, &args);
 
     // `--mode <name>` activates a mode overlay for this run by appending a
@@ -443,7 +443,7 @@ pub async fn cmd_run(
         // `gait_turn_runner::resolve_allow` takes a `Some(profile)`'s allow
         // list literally (no runner-side widening back to disk config), so
         // this must already be the caller's fully-resolved final list.
-        allow: config.allow.clone(),
+        allow: Some(config.allow.clone()),
         deny: config.deny.clone(),
         agent: args.agent_name.clone(),
         max_iter: config.max_iter,
@@ -500,13 +500,21 @@ pub async fn cmd_run(
     let Some(outcome) = turn_or_grace(turn, grace_rx, &refreshes, &abandoned).await else {
         return Ok(0);
     };
-    let outcome = outcome.map_err(|e| CliError::failed_with("[gait] run error", e))?;
+    let mut outcome = outcome.map_err(|e| CliError::failed_with("[gait] run error", e))?;
 
     if sink.failed {
+        let turn_failure = outcome.failure.take();
         let error = outcome
             .run_result
             .as_ref()
             .and_then(failure_error)
+            .or_else(|| {
+                turn_failure.and_then(|e| {
+                    coded_error::from_anyhow(&e)
+                        .is_some()
+                        .then(|| CliError::failed_with("[gait] turn error", e))
+                })
+            })
             .unwrap_or_else(|| CliError::failed("[gait] turn failed; see the diagnostic above"));
         // A turn that recorded its own failure must not be recorded again by `report`.
         return Err(if sink.failure_recorded {
@@ -923,7 +931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unparseable_gait_jsonc_is_an_invalid_input_error() {
+    async fn unparseable_gait_jsonc_keeps_the_config_code() {
         let gait_dir = tempfile::TempDir::new().unwrap();
         std::fs::write(gait_dir.path().join("gait.jsonc"), "{ not json").unwrap();
         let err = cmd_run(
@@ -933,10 +941,9 @@ mod tests {
         )
         .await
         .expect_err("a broken gait.jsonc is an error");
-        assert!(matches!(
-            coded_error::downcast_ref::<CliError>(&err),
-            Some(CliError::InvalidInput(_))
-        ));
+        assert_eq!(coded_error::facts_anyhow(&err).code, "gait.config.invalid");
+        assert_eq!(coded_error::cli::exit_code_anyhow(&err), 65);
+        assert!(crate::cli::error::text(&err).contains("gait.jsonc"));
     }
 
     #[tokio::test]

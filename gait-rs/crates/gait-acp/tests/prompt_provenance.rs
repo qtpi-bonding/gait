@@ -2,8 +2,11 @@
 //! carries a message-attestation batch is logged with the verified body and
 //! the verified author, replay-protected per agent, and confirmed only once
 //! its batch is durable.
-use agent_client_protocol::schema::v1::{NewSessionRequest, PromptRequest};
-use agent_client_protocol::{Client, ConnectTo};
+use agent_client_protocol::schema::v1::{
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+};
+use agent_client_protocol::{Client, ConnectTo, Responder};
 use gait_acp::attestation::Attestor;
 use gait_acp::session_map::SessionMap;
 use gait_proto::gait::log::v1::{Event, Provenance, event, payload};
@@ -20,7 +23,7 @@ use message_attestation::{
 };
 use serde_json::{Map, Value};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -701,6 +704,164 @@ async fn idempotency_key_is_released_when_the_append_fails() {
             "the retry must not be refused as already seen: {error:?}"
         );
     }
+}
+
+fn permission_frame(sig: &gait_proto::gait::sandbox::v1::Signal) -> Vec<u8> {
+    use prost::Message;
+    let encoded = sig.encode_to_vec();
+    let mut frame = vec![1u8];
+    frame.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+    frame.extend(encoded);
+    frame
+}
+
+fn permission_append(
+    body: gait_core::proto::gait::log::v1::event::Body,
+) -> gait_proto::gait::sandbox::v1::Signal {
+    use gait_proto::gait::sandbox::v1::{Append, Signal, signal};
+    Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Append(Append {
+            event: Some(gait_core::proto::envelope::mint(
+                body,
+                None,
+                gait_core::proto::envelope::EventScope::Step {
+                    run: 0,
+                    turn: 0,
+                    step: 0,
+                },
+            )),
+        })),
+    }
+}
+
+fn permission_terminated() -> gait_proto::gait::sandbox::v1::Signal {
+    use gait_proto::gait::sandbox::v1::{FinalizedTurn, Signal, Terminated, signal};
+    Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Terminated(Terminated {
+            turn: Some(FinalizedTurn {
+                outcome: gait_proto::gait::sandbox::v1::FinalizedTurnOutcome::Permissions as i32,
+                message: "ok".into(),
+                ..Default::default()
+            }),
+            failed: false,
+        })),
+    }
+}
+
+fn permission_item() -> gait_core::proto::gait::log::v1::PermissionItem {
+    gait_core::proto::gait::log::v1::PermissionItem {
+        id: "tc1".into(),
+        cmd: "ls".into(),
+        reason: "shell requires permission".into(),
+        patterns: vec!["ls".into()],
+        tool_name: "shell".into(),
+        tool_args: None,
+        preview: None,
+    }
+}
+
+fn bake_permission_prompt(home: &Path) {
+    let permission = permission_append(gait_core::proto::events::permissions(&[permission_item()]));
+    let mut bytes = permission_frame(&permission);
+    bytes.extend(permission_frame(&permission_terminated()));
+    std::fs::write(home.join("mock_frames.0.bin"), bytes).unwrap();
+}
+
+/// A prompt whose input was appended is not safe to replay, even when its
+/// permission resume fails after the client has answered the request.
+#[tokio::test]
+async fn idempotency_key_is_kept_when_the_turn_fails_after_the_append() {
+    set_brain_exe();
+    let (_temp, home, repo) = workspace(Path::new("/tmp"));
+    bake_permission_prompt(&home);
+    let mut meta = Map::new();
+    meta.insert(
+        "gait/idempotency_key".to_string(),
+        Value::String("retry-after-append".into()),
+    );
+    let prompt_text = "logged exactly once";
+
+    let map = SessionMap::new();
+    let (channel, server) =
+        gait_acp::handlers::build_agent_with_attestation(map.clone(), false, None)
+            .into_channel_and_future();
+    tokio::spawn(server);
+    let probe = map.clone();
+    let permission_requests = Arc::new(Mutex::new(0usize));
+    let permission_requests_for_client = permission_requests.clone();
+    let permission_home = home.clone();
+    let (sid, first_error, seen, retry_error) = Client
+        .builder()
+        .on_receive_request(
+            move |req: RequestPermissionRequest,
+                  responder: Responder<RequestPermissionResponse>,
+                  _cx| {
+                let permission_requests = permission_requests_for_client.clone();
+                let permission_home = permission_home.clone();
+                async move {
+                    *permission_requests.lock().unwrap() += 1;
+                    std::fs::write(
+                        permission_home.join("gait.jsonc"),
+                        r#"{ "inference": "mock", }"#,
+                    )
+                    .unwrap();
+                    let once = req
+                        .options
+                        .iter()
+                        .find(|option| option.kind == PermissionOptionKind::AllowOnce)
+                        .unwrap();
+                    responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                            once.option_id.clone(),
+                        )),
+                    ))
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(channel, async |cx| {
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            let request =
+                PromptRequest::new(sid.clone(), vec![prompt_text.into()]).meta(meta.clone());
+            let first_error = cx.send_request(request.clone()).block_task().await.err();
+            let seen = probe.has_seen_idempotency_key(&sid.0, "retry-after-append");
+            assert_eq!(*permission_requests.lock().unwrap(), 1);
+            std::fs::write(home.join("gait.jsonc"), r#"{ "inference": "mock" }"#).unwrap();
+            let retry_error = cx.send_request(request).block_task().await.err();
+            Ok((sid, first_error, seen, retry_error))
+        })
+        .await
+        .expect("connection stays up");
+
+    let first_error = first_error.expect("the resumed turn fails with an error response");
+    assert_eq!(
+        first_error.data.as_ref().and_then(|data| data.get("code")),
+        Some(&Value::String("gait.config.invalid".into()))
+    );
+    assert!(seen, "the appended prompt keeps its idempotency key");
+    assert_eq!(*permission_requests.lock().unwrap(), 1);
+    let retry_error = retry_error.expect("the duplicate prompt is refused");
+    assert_eq!(i32::from(retry_error.code), -32001);
+
+    let events =
+        gait_proto::wire::read_events(&gait_state::session::live::log_path(&home, &sid.0)).unwrap();
+    let user_messages = events.iter().filter(|event| {
+        matches!(
+            event.body.as_ref(),
+            Some(event::Body::Payload(payload))
+                if matches!(
+                    payload.kind.as_ref(),
+                    Some(payload::Kind::UserText(message)) if message.content == prompt_text
+                )
+        )
+    });
+    assert_eq!(user_messages.count(), 1);
 }
 
 /// The same batch delivered to two sessions of one process, concurrently, is

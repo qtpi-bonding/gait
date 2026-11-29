@@ -104,7 +104,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cmd_run_with_a_broken_gait_jsonc_is_an_invalid_input_error() {
+    async fn cmd_run_with_a_broken_gait_jsonc_keeps_the_config_code() {
         let gait_dir = tempfile::TempDir::new().unwrap();
         std::fs::write(gait_dir.path().join("gait.jsonc"), "{ not json").unwrap();
         let argv = vec![
@@ -114,10 +114,8 @@ mod tests {
         let err = cmd_run(&argv)
             .await
             .expect_err("a broken gait.jsonc is an error");
-        assert!(matches!(
-            coded_error::downcast_ref::<crate::cli::error::CliError>(&err),
-            Some(crate::cli::error::CliError::InvalidInput(_))
-        ));
+        assert_eq!(coded_error::facts_anyhow(&err).code, "gait.config.invalid");
+        assert_eq!(coded_error::cli::exit_code_anyhow(&err), 65);
     }
 
     #[tokio::test]

@@ -338,6 +338,7 @@ pub async fn relay_brain_turn(
     session_id: &str,
     exe: &Path,
     sandbox_cfg: &SandboxConfig,
+    config: &crate::config::GaitConfig,
     sandbox_on: bool,
     allow_intree: bool,
     auto: bool,
@@ -358,6 +359,7 @@ pub async fn relay_brain_turn(
             session_id,
             exe,
             sandbox_cfg,
+            config,
             sandbox_on,
             allow_intree,
             auto,
@@ -445,6 +447,7 @@ async fn relay_brain_turn_inner(
     session_id: &str,
     exe: &Path,
     sandbox_cfg: &SandboxConfig,
+    config: &crate::config::GaitConfig,
     sandbox_on: bool,
     allow_intree: bool,
     auto: bool,
@@ -572,7 +575,7 @@ async fn relay_brain_turn_inner(
     // been logged yet), so compute it once and reuse it for every checkpoint
     // enrichment below rather than re-reading the log per ToolResult.
     let turn_n = started.turn_index;
-    let mut profile = lifecycle::build_turn_profile(gait_dir, codebase, profile_inputs);
+    let mut profile = lifecycle::build_turn_profile(gait_dir, codebase, config, profile_inputs);
     {
         use crate::session::retrace::{active_inference, active_mutations, apply_cascade};
         let mut muts = active_mutations(&events);
@@ -733,8 +736,7 @@ async fn relay_brain_turn_inner(
     // SessionStart write above ran, so `events` is complete.
     let sent = async {
         use crate::proto::gait::sandbox::v1::{signal, BrainInit, GitStatus, Signal};
-        let cfg = crate::config::load_config(gait_dir);
-        let config_json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
+        let config_json = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_string());
         let head_hash = repos.codebase.head_hash(codebase).unwrap_or_default();
         let dirty_files = repos.codebase.dirty_files(codebase);
         let profile_json = serde_json::to_string(&profile).unwrap_or_else(|_| "null".to_string());

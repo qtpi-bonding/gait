@@ -473,6 +473,7 @@ pub fn build_agent_with_attestation(
                             let local = tokio::task::LocalSet::new();
                             let mut sink = AcpTurnSink::new(cx.clone(), session_id.clone())
                                 .with_cause_slot(cause_slot.clone());
+                            let result_gate = sink.result_gate();
                             // Install the fs delegate iff the client advertised BOTH
                             // fs methods; otherwise None -> disk I/O under the sandbox
                             // (today's behavior). The spine still authorizes every
@@ -498,7 +499,8 @@ pub fn build_agent_with_attestation(
                                     gait_dir.clone(),
                                     cancel,
                                     provenance,
-                                ),
+                                )
+                                .with_durable_flag(batch_durable.clone()),
                                 TurnInput::Resume => AcpTurnSource::new_resume(
                                     cx,
                                     session_id,
@@ -512,9 +514,11 @@ pub fn build_agent_with_attestation(
                                     session_id,
                                     gait_dir.clone(),
                                     cancel,
-                                ),
+                                )
+                                .with_durable_flag(batch_durable.clone()),
                             }
-                            .with_cause_slot(cause_slot);
+                            .with_cause_slot(cause_slot)
+                            .with_result_gate(result_gate);
                             let opts = gait_turn_runner::TurnRunOpts {
                                 run_id: format!("acp-{sid_thread}"),
                                 session_id: sid_thread.clone(),
@@ -531,7 +535,7 @@ pub fn build_agent_with_attestation(
                                 fs_delegate,
                                 allow_intree: false,
                             };
-                            let outcome = local.block_on(
+                            let mut outcome = local.block_on(
                                 &rt,
                                 gait_turn_runner::run_turn_source(
                                     opts,
@@ -540,6 +544,12 @@ pub fn build_agent_with_attestation(
                                 )
                                 .instrument(span),
                             );
+                            // Surface a refused live turn through the existing error paths.
+                            if let Ok(result) = &mut outcome
+                                && let Some(failure) = result.failure.take()
+                            {
+                                outcome = Err(failure);
+                            }
                             map_thread.take_cascade(&sid_thread);
                             map_thread.clear_prompt_span(&sid_thread);
                             // Read once: the recorded signal and the stop reason must agree

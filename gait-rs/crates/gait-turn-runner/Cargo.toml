@@ -30,3 +30,4 @@ tokio     = { version = "1", features = ["full", "test-util"] }
 tempfile  = "3"
 git2      = "0.20"
 prost     = "0.13"
+coded-error = { workspace = true, features = ["anyhow"] }

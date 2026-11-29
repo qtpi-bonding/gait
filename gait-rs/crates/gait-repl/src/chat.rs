@@ -294,7 +294,7 @@ pub async fn run_chat(
                     // any `Some(profile)` speaks for `allow`/`deny`
                     // literally, so carry the real disk-config lists
                     // through rather than leaving them empty.
-                    allow: base_allow.clone(),
+                    allow: Some(base_allow.clone()),
                     deny: base_deny.clone(),
                     agent: None,
                     max_iter: startup_max_iter,

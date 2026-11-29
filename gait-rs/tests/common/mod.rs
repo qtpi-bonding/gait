@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use gait_core::embed::{
-    run_loop, BrainLaunch, CascadeKillHandle, Diag, LoopConfig, RecordingSink, Session, TurnDriver,
-    TurnSink,
+    run_loop, BrainLaunch, CascadeKillHandle, Diag, RecordingSink, Session, TurnDriver, TurnSink,
 };
 use gait_core::git::{checkpoint::CheckpointRepo, codebase::CodebaseRepo, trace::TraceRepo, Repos};
 use gait_core::port::input::ArgSource;
@@ -209,8 +208,12 @@ pub struct MockDriver {
 
 #[async_trait::async_trait(?Send)]
 impl TurnDriver for MockDriver {
-    fn brain_launch(&self, _session_id: &str) -> BrainLaunch {
-        BrainLaunch::new(
+    fn brain_launch(
+        &self,
+        _session_id: &str,
+        _config: &gait_core::config::GaitConfig,
+    ) -> anyhow::Result<BrainLaunch> {
+        Ok(BrainLaunch::new(
             self.codebase.clone(),
             self.gait_bin.clone(),
             Default::default(),
@@ -224,22 +227,7 @@ impl TurnDriver for MockDriver {
             /*allow*/ vec![],
             /*deny*/ vec![],
             /*result_schema*/ None,
-        )
-    }
-    fn turn_config(&mut self) -> LoopConfig {
-        // Mirror the brain's CliDriver `turn_config()` (turn/brain.rs:494) with
-        // fields the spine consumes. `LoopConfig` has no Default impl.
-        LoopConfig {
-            auto: true,
-            max_iter: None,
-            cancel: None,
-            preview_policy: Default::default(),
-            sandbox_on: false,
-            sandbox_cfg: Default::default(),
-            relay: None,
-            initial_git: None,
-            processes: vec![],
-        }
+        ))
     }
     fn on_turn_error(&mut self, sink: &mut dyn TurnSink, e: anyhow::Error) -> ControlFlow<()> {
         sink.diagnostic(Diag::Error, &format!("{e}"));

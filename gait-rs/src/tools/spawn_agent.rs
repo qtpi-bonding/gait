@@ -1,4 +1,3 @@
-use crate::config::load_config;
 use crate::git::{build_trace_message, TraceTrailers};
 use crate::proto::{events, wire};
 use crate::session::log::{init_session, InitSessionOpts};
@@ -39,11 +38,12 @@ pub fn write_child_session(opts: WriteChildSessionOpts<'_>) -> anyhow::Result<()
             "spawn_agent: no agent identity configured (GAIT_IDENTITY_DIR unset); cannot sign the child's task"
         )
     })?;
+    let config =
+        crate::config::load_config_with(opts.gait_dir, crate::config::ConfigLoadPolicy::Strict)?;
     opts.repos
         .traces
         .create_session_worktree(opts.gait_dir, opts.new_id)?;
 
-    let config = load_config(opts.gait_dir);
     let codebase_hash = opts
         .repos
         .codebase

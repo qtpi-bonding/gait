@@ -261,6 +261,48 @@ async fn run_turn_source_reports_opened_when_the_live_source_yields_nothing() {
     assert!(outcome.run_result.is_none());
 }
 
+#[tokio::test]
+async fn a_live_turn_with_a_broken_gait_jsonc_reports_its_failure() {
+    let ws = setup_gait_dir();
+    let gait_dir = ws.path().to_path_buf();
+    std::fs::write(gait_dir.join("gait.jsonc"), r#"{ "inference": "#).unwrap();
+    let mut sink = RecordingSink::default();
+    let repos = gait_core::embed::Repos::production();
+    let bodies = gait_core::embed::user_turn_events(&repos, &gait_dir, "hello".to_string());
+    let source = Box::new(OneTurnSource {
+        session_updates: None,
+        bodies: Some(bodies),
+    });
+
+    let outcome = run_turn_source(
+        test_opts("run-broken", "broken", &gait_dir),
+        source,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.run_result.is_none());
+    assert_eq!(
+        coded_error::facts_anyhow(outcome.failure.as_ref().unwrap()).code,
+        "gait.config.invalid"
+    );
+
+    std::fs::write(gait_dir.join("gait.jsonc"), r#"{ "inference": "mock" }"#).unwrap();
+    let bodies = gait_core::embed::user_turn_events(&repos, &gait_dir, "hello".to_string());
+    let source = Box::new(OneTurnSource {
+        session_updates: None,
+        bodies: Some(bodies),
+    });
+    let outcome = run_turn_source(
+        test_opts("run-valid", "broken", &gait_dir),
+        source,
+        &mut sink,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.failure.is_none());
+}
+
 /// C2 regression: a caller-supplied `profile.inference` must be layered in
 /// BEFORE `resolve_checked()`, so it can satisfy the "some inference is set"
 /// requirement even when `gait.jsonc` sets no default at all — matching the
@@ -279,7 +321,7 @@ async fn caller_supplied_inference_override_satisfies_resolve_checked_with_no_di
         inference: Some("mock".to_string()),
         explicit_inference_override: true,
         session_updates: vec![],
-        allow: vec![],
+        allow: Some(vec![]),
         deny: vec![],
         agent: None,
         max_iter: None,

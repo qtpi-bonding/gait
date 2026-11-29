@@ -11,9 +11,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gait_core::embed::{
-    self, BrainLaunch, Diag, LoopConfig, TurnDriver, TurnSink, TurnSource, TurnStart,
-};
+use gait_core::embed::{self, BrainLaunch, Diag, TurnDriver, TurnSink, TurnSource, TurnStart};
 use gait_core::proto::gait::log::v1::{RunResult, StreamItem};
 use gait_core::Session;
 
@@ -26,10 +24,10 @@ struct SealedTurnDriver {
     status_block: Option<String>,
     codebase: PathBuf,
     /// Named inference selected for this turn.
-    inference: String,
+    inference_override: Option<String>,
     explicit_inference_override: bool,
     /// Allow list (replaces config.allow).
-    allow: Vec<String>,
+    allow_override: Option<Vec<String>>,
     /// Optional named agent.
     agent_name: Option<String>,
     /// JSON Schema for `structured_done.result`.
@@ -37,7 +35,6 @@ struct SealedTurnDriver {
     /// auto permissions gate.
     auto: bool,
     /// Sandbox config (loaded once from gait.jsonc).
-    sandbox_cfg: gait_core::config::SandboxConfig,
     /// Whether the sandbox is active for this turn.
     sandbox_on: bool,
     /// Optional cascade group handle (pgid or cgroup path) from a parent
@@ -47,12 +44,6 @@ struct SealedTurnDriver {
     deny: Vec<String>,
     /// Per-turn iteration cap (`--max-iter`).
     max_iter: Option<usize>,
-    /// Live per-turn cancellation token, for parity with
-    /// `turn/brain.rs::BrainDriver`. This driver only ever runs via
-    /// `brain_launch()`'s spawned `gait __brain` subprocess, so today this
-    /// token has no external owner to cancel it — kept `Some(..)` so a future
-    /// in-process caller of this driver doesn't silently lose cancellation.
-    cancel: tokio_util::sync::CancellationToken,
     /// Optional editor-buffer delegate injected by a workflow-level consumer
     /// (e.g. a future ACP adapter). `None` for REPL/CLI/workflow nodes.
     fs_delegate: Option<Arc<dyn gait_core::embed::FsDelegate>>,
@@ -68,7 +59,11 @@ struct SealedTurnDriver {
 
 #[async_trait::async_trait(?Send)]
 impl TurnDriver for SealedTurnDriver {
-    fn brain_launch(&self, _session_id: &str) -> BrainLaunch {
+    fn brain_launch(
+        &self,
+        _session_id: &str,
+        config: &gait_core::config::GaitConfig,
+    ) -> anyhow::Result<BrainLaunch> {
         // `GAIT_BRAIN_EXE` overrides the brain binary — the seam that lets an
         // integration test point the spine at `mock_brain` instead of a real
         // `gait __brain`. Unset in production: both supported production
@@ -80,18 +75,30 @@ impl TurnDriver for SealedTurnDriver {
         let gait_bin = std::env::var_os("GAIT_BRAIN_EXE")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("gait")));
+        let inference_layer = gait_core::config::resolver::Overrides {
+            inference: self.inference_override.clone(),
+            ..gait_core::config::resolver::Overrides::empty()
+        };
+        let resolved = gait_core::config::ConfigResolver::new(config.clone())
+            .with(inference_layer)
+            .resolve_checked()?;
+        let inference = resolved
+            .inference
+            .clone()
+            .expect("resolve_checked guarantees inference is Some");
+        let allow = resolve_allow(resolved.allow.clone(), self.allow_override.as_deref());
         let mut bl = BrainLaunch::new(
             self.codebase.clone(),
             gait_bin,
-            self.sandbox_cfg.clone(),
+            config.sandbox.clone(),
             self.sandbox_on,
             self.auto,
             self.max_iter,
             self.cascade_group_arg.clone(),
             self.agent_name.clone(),
-            Some(self.inference.clone()),
+            Some(inference),
             self.explicit_inference_override,
-            self.allow.clone(),
+            allow,
             self.deny.clone(),
             self.result_schema.clone(),
         );
@@ -99,21 +106,11 @@ impl TurnDriver for SealedTurnDriver {
         bl.profile_inputs.status_block = self.status_block.clone();
         bl.fs_delegate = self.fs_delegate.clone();
         bl.allow_intree = self.allow_intree;
-        bl
+        Ok(bl)
     }
 
-    fn turn_config(&mut self) -> LoopConfig {
-        LoopConfig {
-            auto: self.auto,
-            max_iter: self.max_iter,
-            preview_policy: gait_core::config::PreviewPolicy::default(),
-            cancel: Some(self.cancel.clone()),
-            sandbox_on: self.sandbox_on,
-            sandbox_cfg: self.sandbox_cfg.clone(),
-            relay: None,
-            initial_git: None,
-            processes: vec![],
-        }
+    async fn after_turn(&mut self, _sink: &mut dyn TurnSink, _result: &RunResult) {
+        self.last_error = None;
     }
 
     /// A turn error surfaces to the caller through `last_error`, not as a
@@ -259,12 +256,8 @@ impl TurnSource for LiveWithSessionUpdates {
 }
 
 /// CLI/REPL/ACP/workflow-supplied overrides layered on top of this crate's
-/// own disk-config resolution (`gait.jsonc`). `None`/empty fields fall back
-/// to the disk-resolved default; `gait-workflow`'s own caller (Task 2 Step
-/// 4) instead resolves every field itself first (its own
-/// `ConfigResolver`/`Overrides` workflow+node layering) and passes the fully
-/// resolved values through here, so for a real DAG node every field below is
-/// effectively already final.
+/// own disk-config resolution (`gait.jsonc`). `None` fields fall back to the
+/// disk-resolved default; `Some` fields are literal caller overrides.
 #[derive(Clone)]
 pub struct TurnProfileOverride {
     pub verified_goal: Option<String>,
@@ -276,7 +269,9 @@ pub struct TurnProfileOverride {
     /// turn. Core persists these through `SessionUpdate`; the caller never
     /// appends them directly.
     pub session_updates: Vec<gait_core::proto::gait::log::v1::event::Body>,
-    pub allow: Vec<String>,
+    /// `None` uses the config allow list; `Some`, including an empty list,
+    /// uses exactly that list.
+    pub allow: Option<Vec<String>>,
     pub deny: Vec<String>,
     pub agent: Option<String>,
     pub max_iter: Option<usize>,
@@ -303,18 +298,14 @@ impl TurnProfileOverride {
     }
 }
 
-/// Resolve the effective allow list. Unlike `resolve_auto`, presence of the
-/// override — not emptiness of its `allow` field — is what decides fallback:
-/// a caller that supplies a `profile` at all speaks for the allow list
-/// *literally*, so an intentionally empty list (a workflow resolved to "no
-/// tools allowed") must never be silently widened back to the disk-config
-/// default (C3 fix — the old code treated `allow.is_empty()` as "unset" and
-/// fell back to `base_allow`, which quietly widened permissions). Only the
-/// total absence of a profile — nothing to say at all — falls back to
-/// `base_allow`.
-fn resolve_allow(base_allow: Vec<String>, ov: Option<&TurnProfileOverride>) -> Vec<String> {
-    match ov {
-        Some(p) => p.allow.clone(),
+/// Resolve the effective allow list. `None` uses the config list, while
+/// `Some` uses the supplied list literally, including when empty. This matters
+/// because an intentionally empty override ("no tools allowed") must never be
+/// widened back to the config's list; presence, not emptiness, decides the
+/// fallback.
+fn resolve_allow(base_allow: Vec<String>, override_allow: Option<&[String]>) -> Vec<String> {
+    match override_allow {
+        Some(list) => list.to_vec(),
         None => base_allow,
     }
 }
@@ -360,6 +351,8 @@ pub struct TurnRunOutcome {
     pub json: Option<serde_json::Value>,
     pub exit_code: Option<i32>,
     pub run_result: Option<RunResult>,
+    /// The error of a turn that ended without a failed result of its own.
+    pub failure: Option<anyhow::Error>,
 }
 
 /// Map a raw `RunResult` to the runner's own `TurnRunOutcome`. Same
@@ -422,6 +415,7 @@ fn run_result_to_outcome(run_result: RunResult) -> TurnRunOutcome {
         json,
         exit_code,
         run_result: Some(run_result),
+        failure: None,
     }
 }
 
@@ -460,8 +454,6 @@ async fn run_sealed_turn(
 
     let ov = profile.as_ref();
 
-    let loaded = gait_core::config::load_config(&gait_dir);
-    let sandbox_cfg = loaded.sandbox.clone();
     // C2 fix: layer the caller's inference override in via `Overrides`
     // BEFORE calling `resolve_checked()`, exactly like the old
     // `exec_prompt_node`'s consumer/per-call `Overrides` layering did
@@ -470,23 +462,10 @@ async fn run_sealed_turn(
     // (buggy) order in this crate — hard-errors whenever `gait.jsonc` sets no
     // default inference, even when the caller supplies one (e.g. `--inference
     // <name>`, or a workflow script's turn `model`).
-    let inference_layer = gait_core::config::resolver::Overrides {
-        inference: ov.and_then(|p| p.inference.clone()),
-        ..gait_core::config::resolver::Overrides::empty()
-    };
-    let resolved_cfg = gait_core::config::ConfigResolver::new(loaded)
-        .with(inference_layer)
-        .resolve_checked()?;
-    let inference = resolved_cfg
-        .inference
-        .clone()
-        .expect("resolve_checked guarantees inference is Some");
-    let base_allow = resolved_cfg.allow.clone();
-
     let explicit_inference_override = ov.map(|p| p.explicit_inference_override).unwrap_or(false);
     // C3 fix: see `resolve_allow`'s doc comment — an empty `profile.allow` is
     // preserved literally, not silently widened to `base_allow`.
-    let allow = resolve_allow(base_allow, ov);
+    let allow_override = ov.and_then(|p| p.allow.clone());
     let deny = ov.map(|p| p.deny.clone()).unwrap_or_default();
     let agent_name = ov.and_then(|p| p.agent.clone());
     let max_iter = ov.and_then(|p| p.max_iter);
@@ -507,18 +486,16 @@ async fn run_sealed_turn(
         verified_goal,
         status_block,
         codebase,
-        inference,
+        inference_override: ov.and_then(|p| p.inference.clone()),
         explicit_inference_override,
-        allow,
+        allow_override,
         agent_name,
         result_schema,
         auto,
-        sandbox_cfg,
         sandbox_on,
         cascade_group_arg,
         deny,
         max_iter,
-        cancel: tokio_util::sync::CancellationToken::new(),
         fs_delegate,
         allow_intree,
         last_error: None,
@@ -536,8 +513,25 @@ async fn run_sealed_turn(
     )
     .await?;
 
+    let last_error = driver.last_error.take();
     match direct.result.take() {
-        Some(turn_result) => Ok(run_result_to_outcome(turn_result)),
+        Some(turn_result) => {
+            let is_failed = turn_result
+                .turns
+                .last()
+                .and_then(|turn| turn.outcome.as_ref())
+                .is_some_and(|outcome| {
+                    matches!(
+                        outcome,
+                        gait_core::proto::gait::log::v1::turn_result::Outcome::Failed(_)
+                    )
+                });
+            let mut outcome = run_result_to_outcome(turn_result);
+            if !is_failed {
+                outcome.failure = last_error;
+            }
+            Ok(outcome)
+        }
         // C1: a live source that exhausted without ever producing a
         // TurnResult (e.g. it only relayed permission/resume plumbing, or
         // yielded nothing this call) is the ordinary "still open" case, not
@@ -551,6 +545,7 @@ async fn run_sealed_turn(
             json: None,
             exit_code: None,
             run_result: None,
+            failure: last_error,
         }),
         // A literal one-shot source producing no result IS unexpected.
         // `driver.last_error` is set by `on_turn_error` whenever `run_loop`
@@ -558,10 +553,10 @@ async fn run_sealed_turn(
         // normally (see that fn's doc comment) — prefer it over the generic
         // fallback so the actual cause reaches the caller instead of a
         // contentless "no TurnResult" message.
-        None => Err(driver
-            .last_error
-            .take()
-            .unwrap_or_else(|| anyhow::anyhow!("run_loop returned without a TurnResult"))),
+        None => {
+            Err(last_error
+                .unwrap_or_else(|| anyhow::anyhow!("run_loop returned without a TurnResult")))
+        }
     }
 }
 
@@ -662,18 +657,16 @@ mod tests {
             verified_goal: None,
             status_block: None,
             codebase: PathBuf::from("/tmp/cb"),
-            inference: "test".into(),
+            inference_override: Some("test".into()),
             explicit_inference_override: false,
-            allow: vec![],
+            allow_override: Some(vec![]),
             agent_name: None,
             result_schema: None,
             auto: false,
-            sandbox_cfg: gait_core::config::SandboxConfig::default(),
             sandbox_on: true,
             cascade_group_arg: None,
             deny: vec![],
             max_iter: None,
-            cancel: tokio_util::sync::CancellationToken::new(),
             fs_delegate: None,
             allow_intree: false,
             last_error: None,
@@ -708,24 +701,73 @@ mod tests {
             verified_goal: None,
             status_block: None,
             codebase: PathBuf::from("/tmp/cb"),
-            inference: "test".into(),
+            inference_override: Some("test".into()),
             explicit_inference_override: false,
-            allow: vec!["run_workflow".into()],
+            allow_override: Some(vec!["run_workflow".into()]),
             agent_name: None,
             result_schema: None,
             auto: false,
-            sandbox_cfg: gait_core::config::SandboxConfig::default(),
             sandbox_on: true,
             cascade_group_arg: None,
             deny: vec![],
             max_iter: None,
-            cancel: tokio_util::sync::CancellationToken::new(),
             fs_delegate: None,
             allow_intree: false,
             last_error: None,
         };
         // Verify the driver holds the paths used to construct BrainLaunch.
         assert_eq!(driver.codebase, PathBuf::from("/tmp/cb"));
+    }
+
+    #[test]
+    fn a_profile_without_overrides_uses_the_config() {
+        fn driver() -> SealedTurnDriver {
+            SealedTurnDriver {
+                verified_goal: None,
+                status_block: None,
+                codebase: PathBuf::from("/tmp/cb"),
+                inference_override: None,
+                explicit_inference_override: false,
+                allow_override: None,
+                agent_name: None,
+                result_schema: None,
+                auto: false,
+                sandbox_on: true,
+                cascade_group_arg: None,
+                deny: vec![],
+                max_iter: None,
+                fs_delegate: None,
+                allow_intree: false,
+                last_error: None,
+            }
+        }
+
+        let config = gait_core::config::GaitConfig {
+            inference: Some("configured-inference".into()),
+            allow: vec!["read".into(), "write".into()],
+            ..gait_core::config::GaitConfig::default()
+        };
+        let launch = driver().brain_launch("sess", &config).unwrap();
+        assert_eq!(
+            launch.profile_inputs.inference_override.as_deref(),
+            Some("configured-inference")
+        );
+        assert_eq!(launch.profile_inputs.allow, config.allow);
+
+        let mut empty_allow_driver = driver();
+        empty_allow_driver.allow_override = Some(vec![]);
+        let launch = empty_allow_driver.brain_launch("sess", &config).unwrap();
+        assert!(launch.profile_inputs.allow.is_empty());
+
+        let config_without_inference = gait_core::config::GaitConfig {
+            inference: None,
+            ..config
+        };
+        let err = match driver().brain_launch("sess", &config_without_inference) {
+            Ok(_) => panic!("a config without inference must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("no inference"));
     }
 
     #[tokio::test]
@@ -748,23 +790,23 @@ mod tests {
             verified_goal: None,
             status_block: None,
             codebase: std::path::PathBuf::from("/tmp/x"),
-            inference: "test".into(),
+            inference_override: Some("test".into()),
             explicit_inference_override: false,
-            allow: vec![],
+            allow_override: Some(vec![]),
             agent_name: None,
             result_schema: None,
             auto: false,
-            sandbox_cfg: gait_core::config::SandboxConfig::default(),
             sandbox_on: true,
             cascade_group_arg: None,
             deny: vec![],
             max_iter: None,
-            cancel: tokio_util::sync::CancellationToken::new(),
             fs_delegate: Some(Arc::new(Fake) as Arc<dyn gait_core::embed::FsDelegate>),
             allow_intree: false,
             last_error: None,
         };
-        let bl = driver.brain_launch("sess-x");
+        let bl = driver
+            .brain_launch("sess-x", &gait_core::config::GaitConfig::default())
+            .unwrap();
         assert!(
             bl.fs_delegate.is_some(),
             "brain_launch must carry the injected delegate"
@@ -778,7 +820,7 @@ mod tests {
             inference: None,
             explicit_inference_override: false,
             session_updates: vec![],
-            allow: vec![],
+            allow: Some(vec![]),
             deny: vec![],
             agent: None,
             max_iter: None,
@@ -791,7 +833,7 @@ mod tests {
             inference: None,
             explicit_inference_override: false,
             session_updates: vec![],
-            allow: vec![],
+            allow: Some(vec![]),
             deny: vec![],
             agent: None,
             max_iter: None,
@@ -824,7 +866,7 @@ mod tests {
             inference: None,
             explicit_inference_override: false,
             session_updates: vec![],
-            allow,
+            allow: Some(allow),
             deny: vec![],
             agent: None,
             max_iter: None,
@@ -844,14 +886,14 @@ mod tests {
         let base = vec!["run_workflow".to_string()];
         let empty_override = empty_profile(vec![]);
         assert_eq!(
-            resolve_allow(base.clone(), Some(&empty_override)),
+            resolve_allow(base.clone(), empty_override.allow.as_deref()),
             Vec::<String>::new(),
             "an explicit empty allow list must stay empty"
         );
 
         let non_empty_override = empty_profile(vec!["read".to_string()]);
         assert_eq!(
-            resolve_allow(base.clone(), Some(&non_empty_override)),
+            resolve_allow(base.clone(), non_empty_override.allow.as_deref()),
             vec!["read".to_string()],
             "a non-empty override must still win over the base"
         );

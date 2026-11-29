@@ -42,10 +42,7 @@ impl ScriptTurnExecutor {
     /// Build `TurnRunOpts` for a request WITHOUT running a turn — the single
     /// place this executor maps request fields onto a `TurnSpec`
     /// (`run_turn` uses it too, then drives through `drive_turn`).
-    pub(crate) fn opts_for(
-        &self,
-        req: &TurnRequest,
-    ) -> anyhow::Result<gait_turn_runner::TurnRunOpts> {
+    pub(crate) fn opts_for(&self, req: &TurnRequest) -> gait_turn_runner::TurnRunOpts {
         // The host chooses the step's session id once (`req.session_id`,
         // `continueSession` or a fresh id) so retries reuse it; when the
         // request carries none (a direct executor call), fall back to the
@@ -65,9 +62,7 @@ impl ScriptTurnExecutor {
             Some(cs) if !cs.is_empty() => cs.clone(),
             _ => String::new(),
         };
-        // A script's `model` names a gait inference: resolution is checked, so
-        // an unknown name fails with the resolver's error rather than being
-        // silently ignored.
+        // A script's `model` names a gait inference; the runner resolves it.
         let codebase = match &req.codebase {
             Some(cb) if cb.is_absolute() => cb.clone(),
             Some(cb) => self.codebase.join(cb),
@@ -108,7 +103,7 @@ impl TurnExecutor for ScriptTurnExecutor {
             Some(tx) => tx.clone(),
             None => anyhow::bail!("script turn executor has no output channel attached"),
         };
-        let opts = self.opts_for(&req)?;
+        let opts = self.opts_for(&req);
         drive_turn(opts, prompt, frames).await
     }
 
@@ -168,18 +163,18 @@ mod tests {
         let ws = setup_gait_dir();
         let ex = executor(ws.path());
 
-        // A named model overrides the configured default inference.
+        // A named model is passed through for the runner to resolve.
         let mut req = base_req();
         req.model = Some("other".to_string());
-        let opts = ex.opts_for(&req).unwrap();
+        let opts = ex.opts_for(&req);
         let profile = opts.profile.as_ref().unwrap();
         assert_eq!(profile.inference.as_deref(), Some("other"));
 
-        // No model → the configured default from gait.jsonc.
+        // No model → let the runner resolve the configured default.
         let req = base_req();
-        let opts = ex.opts_for(&req).unwrap();
+        let opts = ex.opts_for(&req);
         let profile = opts.profile.as_ref().unwrap();
-        assert_eq!(profile.inference.as_deref(), Some("mock"));
+        assert_eq!(profile.inference, None);
     }
 
     #[test]
@@ -192,9 +187,12 @@ mod tests {
         req.auto = Some(true);
         req.output_schema = Some(json!({"type": "object"}));
         req.codebase = Some(PathBuf::from("sub/worktree"));
-        let opts = ex.opts_for(&req).unwrap();
+        let opts = ex.opts_for(&req);
         let profile = opts.profile.as_ref().unwrap();
-        assert_eq!(profile.allow, vec!["read".to_string(), "write".to_string()]);
+        assert_eq!(
+            profile.allow,
+            Some(vec!["read".to_string(), "write".to_string()])
+        );
         assert_eq!(profile.agent.as_deref(), Some("reviewer"));
         assert_eq!(profile.auto, Some(true));
         assert_eq!(
@@ -214,6 +212,11 @@ mod tests {
         assert!(opts.cascade_group_arg.is_none());
         assert!(opts.fs_delegate.is_none());
         assert!(!opts.allow_intree);
+
+        let mut req = base_req();
+        req.allow = Vec::new();
+        let opts = ex.opts_for(&req);
+        assert_eq!(opts.profile.as_ref().unwrap().allow, None);
     }
 
     #[test]
@@ -224,26 +227,26 @@ mod tests {
         // With a continue_session, the continue marker is it.
         let mut req = base_req();
         req.continue_session = Some("prior".to_string());
-        let opts = ex.opts_for(&req).unwrap();
+        let opts = ex.opts_for(&req);
         assert_eq!(opts.continue_session, "prior");
         assert_eq!(opts.session_id, "prior");
 
         // The request's session id (chosen once by the host) is the session.
         let mut req = base_req();
         req.session_id = "host-chosen".to_string();
-        let opts = ex.opts_for(&req).unwrap();
+        let opts = ex.opts_for(&req);
         assert_eq!(opts.session_id, "host-chosen");
         assert_eq!(opts.continue_session, "");
 
         // Without one: a fresh session id, empty continue marker.
         let req = base_req();
-        let first = ex.opts_for(&req).unwrap();
+        let first = ex.opts_for(&req);
         assert!(!first.session_id.is_empty());
         assert_eq!(first.continue_session, "");
 
         // Two fresh calls give different ids.
         let req = base_req();
-        let second = ex.opts_for(&req).unwrap();
+        let second = ex.opts_for(&req);
         assert_ne!(first.session_id, second.session_id);
     }
 
