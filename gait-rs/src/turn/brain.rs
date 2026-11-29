@@ -27,6 +27,8 @@ use gait_proto::gait::sandbox::v1::{
     signal, Append, Diagnostic, Signal, StreamForward, Terminated,
 };
 
+const INTERRUPT_EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 // `brain_scope()` now lives in `gait-sandbox::sandbox` (re-exported at the crate
 // root as `crate::sandbox::brain_scope`) — it constructs a `SandboxScope`, so it
 // belongs in `sandbox`, not here.
@@ -127,6 +129,20 @@ pub struct BrainConfig {
 /// 5. Call `turn::run_turn`.
 /// 6. Send Terminated signal to the spine.
 pub async fn run_brain(config: BrainConfig, gait_dir: PathBuf, codebase_path: PathBuf) {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut interrupt) = signal(SignalKind::interrupt()) {
+            let interrupt_cancel = cancel.clone();
+            tokio::spawn(async move {
+                interrupt.recv().await;
+                interrupt_cancel.cancel();
+                tokio::time::sleep(INTERRUPT_EXIT_GRACE).await;
+                std::process::exit(130);
+            });
+        }
+    }
     // ── Apply brain seal ──────────────────────────────────────────────────────
     let seal_status = crate::sandbox::platform_sandbox()
         .apply(&brain_scope())
@@ -342,7 +358,7 @@ pub async fn run_brain(config: BrainConfig, gait_dir: PathBuf, codebase_path: Pa
         log_mirror,
         initial_git,
         processes,
-        cancel: tokio_util::sync::CancellationToken::new(),
+        cancel: cancel.clone(),
     };
 
     // Teardown SIGTERM guard (mirrors `crate::turn::hand::install_sigterm_guard`,

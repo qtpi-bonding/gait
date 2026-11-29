@@ -551,6 +551,7 @@ async fn relay_brain_turn_inner(
         // The brain continues this turn's trace (TRACEPARENT/BAGGAGE).
         crate::launch::with_trace_env(&mut std_cmd);
         std_cmd.env(crate::trace::TURN_ID_ENV, &turn_id);
+        crate::process::ignore_interrupt_until_handled(&mut std_cmd);
         // Set up cascade group enrollment hooks (setsid for brain = first call).
         group
             .configure_enrolled(&mut std_cmd)

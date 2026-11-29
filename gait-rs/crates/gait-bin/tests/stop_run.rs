@@ -319,3 +319,71 @@ fn a_stop_mid_stream_is_a_cancel() {
         finished.log,
     );
 }
+
+#[cfg(target_os = "linux")]
+fn find_brain(parent: i32) -> i32 {
+    for entry in fs::read_dir("/proc").unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let Ok(pid) = name.to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(after_comm) = stat.rfind(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[after_comm + 1..].split_whitespace().collect();
+        if fields.get(1).and_then(|value| value.parse::<i32>().ok()) != Some(parent) {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        if cmdline
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"__brain")
+        {
+            return pid;
+        }
+    }
+    panic!("no __brain child found for gait process {parent}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[serial]
+fn ctrl_c_is_a_cancel() {
+    let run = Run::start(Mode::Stream);
+    unsafe {
+        libc::kill(-run.pid(), libc::SIGINT);
+    }
+    let finished = run.finish();
+    assert_recorded_cancel(&finished);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[serial]
+fn ctrl_c_that_reaches_the_brain_first_is_a_cancel() {
+    let run = Run::start(Mode::Stream);
+    let brain = find_brain(run.pid());
+    // Ctrl-C signals the whole group at once; this fixes the order in which the
+    // brain is the first to act on it.
+    let shared_group = unsafe { libc::getpgid(brain) == run.pid() };
+    if shared_group {
+        eprintln!("ctrl_c_that_reaches_the_brain_first_is_a_cancel: cgroup case");
+        unsafe {
+            libc::kill(brain, libc::SIGINT);
+        }
+        thread::sleep(Duration::from_millis(200));
+    } else {
+        eprintln!("ctrl_c_that_reaches_the_brain_first_is_a_cancel: separate-group case");
+    }
+    unsafe {
+        libc::kill(-run.pid(), libc::SIGINT);
+    }
+    let finished = run.finish();
+    assert_recorded_cancel(&finished);
+}

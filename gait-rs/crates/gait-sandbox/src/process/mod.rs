@@ -74,6 +74,30 @@ pub fn join_cascade_group(handle: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Configure a child to start with SIGINT ignored so that a Ctrl-C delivered
+/// before it installs its own handler cannot kill it; use this only for a child
+/// that installs a SIGINT handler (which also restores the default for that
+/// child's own children).
+pub fn ignore_interrupt_until_handled(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `signal` is async-signal-safe and this hook runs in the
+        // child between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::signal(libc::SIGINT, libc::SIG_IGN) == libc::SIG_ERR {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
 // ── proc_start_time (relocated from session/processes.rs, D6) ────────────────────
 
 /// Return the kernel-reported process start time (seconds since boot epoch on
