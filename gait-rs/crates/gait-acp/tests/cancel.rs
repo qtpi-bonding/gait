@@ -1,9 +1,9 @@
 //! Phase 4 integration tests: session/cancel in both turn phases resolves the
 //! in-flight prompt with StopReason::Cancelled.
 use agent_client_protocol::schema::v1::{
-    CancelNotification, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, StopReason,
+    CancelNotification, DeleteSessionRequest, ListSessionsRequest, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, StopReason,
 };
 use agent_client_protocol::{Client, ConnectTo, Responder};
 use gait_acp::session_map::SessionMap;
@@ -12,6 +12,233 @@ use gait_proto::gait::sandbox::v1::{Append, Signal, StreamForward, Terminated, s
 use prost::Message;
 use std::path::Path;
 use std::time::Duration;
+use std::time::Instant;
+
+async fn wait_for_file(path: &Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if path.exists() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {path:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn wait_for_markers(dir: &Path, count: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let found = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("mock_ignoring_term.")
+            })
+            .count();
+        if found >= count {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for brain markers"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_returns_before_the_stop_grace() {
+    let (_t, gait_dir, repo) = workspace();
+    write_frames(
+        &gait_dir,
+        0,
+        &[forward_event(gait_core::proto::events::assistant_text(
+            "working".into(),
+        ))],
+    );
+    std::fs::write(gait_dir.join("mock_hang_ms"), "10000").unwrap();
+    let (channel, server) = gait_acp::build_agent(SessionMap::new()).into_channel_and_future();
+    tokio::spawn(server);
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        Client.builder().connect_with(channel, async |cx| {
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            let prompt = cx.send_request(PromptRequest::new(sid.clone(), vec!["run".into()]));
+            let prompt = tokio::spawn(async move { prompt.block_task().await });
+            wait_for_file(&gait_dir.join("mock_pid")).await;
+            let started = Instant::now();
+            cx.send_notification(CancelNotification::new(sid.clone()))
+                .unwrap();
+            let listed = cx
+                .send_request(ListSessionsRequest::new().cwd(None))
+                .block_task()
+                .await?;
+            let elapsed = started.elapsed();
+            let prompt = prompt.await.unwrap()?;
+            Ok((listed, prompt.stop_reason, elapsed))
+        }),
+    )
+    .await
+    .expect("client run timed out")
+    .expect("connection stays alive");
+    assert!(
+        result.2 < Duration::from_millis(200),
+        "list took {:?}",
+        result.2
+    );
+    assert_eq!(result.1, StopReason::Cancelled);
+}
+
+#[tokio::test]
+async fn a_delete_during_a_turn_does_not_hold_the_dispatch_loop() {
+    let (_t, gait_dir, repo) = workspace();
+    write_frames(
+        &gait_dir,
+        0,
+        &[forward_event(gait_core::proto::events::assistant_text(
+            "working".into(),
+        ))],
+    );
+    std::fs::write(gait_dir.join("mock_hang_ms"), "10000").unwrap();
+    let (channel, server) = gait_acp::build_agent(SessionMap::new()).into_channel_and_future();
+    tokio::spawn(server);
+    let result = tokio::time::timeout(
+        Duration::from_secs(60),
+        Client.builder().connect_with(channel, async |cx| {
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            let prompt = tokio::spawn({
+                let cx = cx.clone();
+                let sid = sid.clone();
+                async move {
+                    cx.send_request(PromptRequest::new(sid, vec!["run".into()]))
+                        .block_task()
+                        .await
+                }
+            });
+            wait_for_file(&gait_dir.join("mock_pid")).await;
+            let before_delete = cx
+                .send_request(ListSessionsRequest::new().cwd(Some(repo.clone())))
+                .block_task()
+                .await?;
+            assert!(
+                before_delete.sessions.iter().any(|s| s.session_id == sid),
+                "session should be listed before delete"
+            );
+            let started = Instant::now();
+            let delete = cx.send_request(DeleteSessionRequest::new(sid.clone()));
+            let delete = tokio::spawn(async move { delete.block_task().await });
+            let listed = cx
+                .send_request(ListSessionsRequest::new().cwd(Some(repo.clone())))
+                .block_task()
+                .await?;
+            let elapsed = started.elapsed();
+            let deleted = delete.await.unwrap();
+            assert!(deleted.is_ok(), "delete response should be Ok");
+            let later = cx
+                .send_request(ListSessionsRequest::new().cwd(Some(repo.clone())))
+                .block_task()
+                .await?;
+            let _ = prompt.await;
+            Ok((sid, listed, deleted, later, elapsed))
+        }),
+    )
+    .await
+    .expect("client run timed out")
+    .expect("connection stays alive");
+    assert!(
+        result.4 < Duration::from_millis(200),
+        "list took {:?}",
+        result.4
+    );
+    assert!(!result.3.sessions.iter().any(|s| s.session_id == result.0));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn drain_stops_all_sessions_together_and_kills_brains_that_ignore_sigterm() {
+    let (_t, gait_dir, repo) = workspace();
+    std::fs::write(gait_dir.join("mock_ignore_term"), b"").unwrap();
+    write_frames(
+        &gait_dir,
+        0,
+        &[forward_event(gait_core::proto::events::assistant_text(
+            "working".into(),
+        ))],
+    );
+    std::fs::write(gait_dir.join("mock_hang_ms"), "60000").unwrap();
+    let map = SessionMap::new();
+    let (channel, server) = gait_acp::build_agent(map.clone()).into_channel_and_future();
+    tokio::spawn(server);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        Client.builder().connect_with(channel, async |cx| {
+            let mut prompts = Vec::new();
+            for n in 1..=6 {
+                let sid = cx
+                    .send_request(NewSessionRequest::new(repo.clone()))
+                    .block_task()
+                    .await?
+                    .session_id;
+                prompts.push(tokio::spawn({
+                    let cx = cx.clone();
+                    async move {
+                        cx.send_request(PromptRequest::new(sid, vec!["run".into()]))
+                            .block_task()
+                            .await
+                    }
+                }));
+                wait_for_markers(&gait_dir, n).await;
+            }
+            let started = Instant::now();
+            tokio::task::spawn_blocking({
+                let map = map.clone();
+                move || map.drain()
+            })
+            .await
+            .unwrap();
+            assert!(started.elapsed() < Duration::from_millis(1500));
+            let mut checked = 0;
+            for entry in std::fs::read_dir(&gait_dir).unwrap().filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(pid) = name.strip_prefix("mock_ignoring_term.") {
+                    checked += 1;
+                    let stat =
+                        std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                    let state = stat
+                        .rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.chars().next());
+                    assert!(
+                        state.is_none() || state == Some('Z'),
+                        "process {pid} is alive"
+                    );
+                }
+            }
+            assert_eq!(checked, 6, "expected 6 brain pids to be checked");
+            for prompt in prompts {
+                let res = prompt.await.expect("prompt task");
+                drop(res);
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .expect("client run timed out")
+    .expect("connection stays alive");
+}
 
 fn frame(sig: &Signal) -> Vec<u8> {
     let b = sig.encode_to_vec();

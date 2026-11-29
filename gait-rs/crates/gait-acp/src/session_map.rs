@@ -38,23 +38,28 @@ pub struct SessionEntry {
 }
 
 #[derive(Clone, Default)]
-pub struct SessionMap(Arc<Mutex<HashMap<String, SessionEntry>>>);
+pub struct SessionMap(
+    Arc<Mutex<HashMap<String, SessionEntry>>>,
+    Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+);
 
-/// Fire both cancel signals on a `SessionEntry`: trip the per-turn token
-/// (unblocks a pending permission await) and, if a cascade kill handle is
-/// attached, `kill()` it (SIGTERM a running brain). Shared by `cancel`
-/// (which peeks) and `remove` (which owns the entry); neither path may skip
-/// the cascade, or a hung brain would survive until its own deadline.
-fn stop_entry(entry: &SessionEntry) {
-    entry.cancel.cancel();
-    if let Some(c) = &entry.cascade {
-        c.kill();
+fn join_thread(join: std::thread::JoinHandle<()>) {
+    if let Err(error) = join.join() {
+        tracing::debug!(?error, "turn/background thread panicked while joining");
     }
 }
 
 impl SessionMap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn track(&self, handle: Option<std::thread::JoinHandle<()>>) {
+        let mut handles = self.1.lock().unwrap();
+        handles.retain(|handle| !handle.is_finished());
+        if let Some(handle) = handle {
+            handles.push(handle);
+        }
     }
 
     /// Record a freshly-minted session. session-ids are globally unique, so the
@@ -211,10 +216,16 @@ impl SessionMap {
     /// brain). Peeks — does NOT take the cascade, which the turn thread's own
     /// completion path still calls `take_cascade` on. No-op on unknown session.
     pub fn cancel(&self, session_id: &str, cause: Option<gait_state::proto::events::CancelCause>) {
-        let guard = self.0.lock().unwrap();
-        if let Some(entry) = guard.get(session_id) {
-            crate::notice_meta::record_cause(&entry.cancel_cause, cause);
-            stop_entry(entry);
+        let cascade = {
+            let guard = self.0.lock().unwrap();
+            guard.get(session_id).map(|entry| {
+                crate::notice_meta::record_cause(&entry.cancel_cause, cause);
+                entry.cancel.cancel();
+                entry.cascade.clone()
+            })
+        };
+        if let Some(cascade) = cascade.flatten() {
+            self.track(cascade.kill_in_background());
         }
     }
 
@@ -307,13 +318,23 @@ impl SessionMap {
                 pending.push((e.cascade.take(), e.join.take()));
             }
         }
-        for (cascade, join) in pending {
+        let mut stops = Vec::new();
+        for (cascade, _) in &pending {
             if let Some(c) = cascade {
-                c.kill();
+                stops.push(c.kill_in_background());
             }
+        }
+        for (_, join) in pending {
             if let Some(j) = join {
-                let _ = j.join();
+                join_thread(j);
             }
+        }
+        for stop in stops.into_iter().flatten() {
+            join_thread(stop);
+        }
+        let tracked = std::mem::take(&mut *self.1.lock().unwrap());
+        for handle in tracked {
+            join_thread(handle);
         }
     }
 
@@ -338,11 +359,53 @@ impl SessionMap {
     /// connection) is a no-op. Returns the entry's gait_dir if it was present.
     pub fn remove(&self, session_id: &str) -> Option<PathBuf> {
         let entry = self.0.lock().unwrap().remove(session_id)?;
-        stop_entry(&entry);
+        // Neither removal path may skip the cascade stop, or a hung brain would
+        // survive until its own deadline.
+        entry.cancel.cancel();
+        if let Some(cascade) = entry.cascade {
+            cascade.kill();
+        }
         if let Some(join) = entry.join {
-            let _ = join.join();
+            join_thread(join);
         }
         Some(entry.gait_dir)
+    }
+
+    /// Remove a session immediately, completing the old blocking removal
+    /// semantics on a helper thread before running `then`.
+    pub fn remove_then(&self, session_id: &str, then: impl FnOnce() + Send + 'static) {
+        let Some(entry) = self.0.lock().unwrap().remove(session_id) else {
+            then();
+            return;
+        };
+        // Neither removal path may skip the cascade stop, or a hung brain would
+        // survive until its own deadline.
+        entry.cancel.cancel();
+        let stop = entry
+            .cascade
+            .and_then(|cascade| cascade.kill_in_background());
+        let turn = entry.join;
+        if stop.is_none()
+            && turn
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished)
+        {
+            if let Some(turn) = turn {
+                join_thread(turn);
+            }
+            then();
+            return;
+        }
+        let handle = std::thread::spawn(move || {
+            if let Some(stop) = stop {
+                join_thread(stop);
+            }
+            if let Some(turn) = turn {
+                join_thread(turn);
+            }
+            then();
+        });
+        self.track(Some(handle));
     }
 
     pub fn contains(&self, gait_dir: &Path, session_id: &str) -> bool {
@@ -357,6 +420,7 @@ impl SessionMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     #[test]
     fn insert_then_contains() {
@@ -368,6 +432,30 @@ mod tests {
         );
         assert!(m.contains(Path::new("/g/.gait"), "sess-1"));
         assert!(!m.contains(Path::new("/other/.gait"), "sess-1"));
+    }
+
+    #[test]
+    fn remove_then_runs_inline_without_a_turn() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
+        let (done_tx, done_rx) = mpsc::channel();
+        map.remove_then("session", move || done_tx.send(()).unwrap());
+        assert!(done_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn remove_then_runs_after_a_live_turn_ends() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
+        let (release_tx, release_rx) = mpsc::channel();
+        let turn = std::thread::spawn(move || release_rx.recv().unwrap());
+        map.set_turn_thread("session", turn);
+        let (done_tx, done_rx) = mpsc::channel();
+        map.remove_then("session", move || done_tx.send(()).unwrap());
+        assert!(done_rx.try_recv().is_err());
+        release_tx.send(()).unwrap();
+        map.drain();
+        assert!(done_rx.try_recv().is_ok());
     }
 
     #[test]

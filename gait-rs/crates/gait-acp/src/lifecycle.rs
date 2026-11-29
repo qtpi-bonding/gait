@@ -2,8 +2,8 @@
 //! `session/delete`. See docs/plans/2026-07-12-acp-adapter-phase7-design.md.
 //!
 //! Every handler here is a synchronous request-thread operation (daemonless
-//! invariant): `close`/`delete` may cancel and *join* an in-flight turn thread
-//! (via `SessionMap::remove`) but start no new long-lived process.
+//! invariant): `close`/`delete` schedule their filesystem work after stopping
+//! an in-flight turn, without blocking the dispatch loop.
 //!
 //! Session content — which sessions exist, their cwd, their state — comes
 //! from gait's persisted layer (`gait_ops::session::ps` +
@@ -271,12 +271,25 @@ pub fn close_session(
         ));
     };
 
-    // Cancel + join any live turn on this connection FIRST — bulk_act takes
-    // the SessionLock and classify_bulk marks a running session ineligible,
-    // so the turn must be settled before we classify/act (design §6 ordering).
-    map.remove(&sid);
+    let span = tracing::Span::current();
+    let callback_sid = sid.clone();
+    map.remove_then(&sid, move || {
+        // The removal work runs only after the turn has ended.
+        span.in_scope(|| {
+            if let Err(error) = finish_close(&gait_dir, &callback_sid, responder) {
+                tracing::debug!(?error, "failed to send close response");
+            }
+        });
+    });
+    Ok(())
+}
 
-    let plan = match plan_for_one(&gait_dir, &sid, BulkVerb::Persist) {
+fn finish_close(
+    gait_dir: &Path,
+    sid: &str,
+    responder: Responder<CloseSessionResponse>,
+) -> Result<(), agent_client_protocol::Error> {
+    let plan = match plan_for_one(gait_dir, sid, BulkVerb::Persist) {
         Ok(p) => p,
         Err(e) => return responder.respond_with_error(error::acp_error(&e, error::CLOSE_SESSION)),
     };
@@ -285,7 +298,7 @@ pub fn close_session(
         Err(why) => {
             return responder.respond_with_error(error::acp_error(
                 &coded_error::into_anyhow(PromptError::CannotClose {
-                    sid: sid.clone(),
+                    sid: sid.to_string(),
                     why,
                 }),
                 error::CLOSE_SESSION,
@@ -293,7 +306,7 @@ pub fn close_session(
         }
     };
     match gait_ops::session::bulk_act(
-        &gait_dir, &plan, /* confirmed */ true, /* force */ true,
+        gait_dir, &plan, /* confirmed */ true, /* force */ true,
     ) {
         Ok(_) => responder.respond(CloseSessionResponse::new()),
         Err(e) => responder.respond_with_error(error::acp_error(&e, error::CLOSE_SESSION)),
@@ -315,8 +328,25 @@ pub fn delete_session(
         ));
     };
 
-    map.remove(&sid); // cancel + join any live turn
-    let plan = match plan_for_one(&gait_dir, &sid, BulkVerb::Discard) {
+    let span = tracing::Span::current();
+    let callback_sid = sid.clone();
+    map.remove_then(&sid, move || {
+        // The removal work runs only after the turn has ended.
+        span.in_scope(|| {
+            if let Err(error) = finish_delete(&gait_dir, &callback_sid, responder) {
+                tracing::debug!(?error, "failed to send delete response");
+            }
+        });
+    });
+    Ok(())
+}
+
+fn finish_delete(
+    gait_dir: &Path,
+    sid: &str,
+    responder: Responder<DeleteSessionResponse>,
+) -> Result<(), agent_client_protocol::Error> {
+    let plan = match plan_for_one(gait_dir, sid, BulkVerb::Discard) {
         Ok(p) => p,
         Err(e) => return responder.respond_with_error(error::acp_error(&e, error::DELETE_SESSION)),
     };
@@ -325,7 +355,7 @@ pub fn delete_session(
         Err(why) => {
             return responder.respond_with_error(error::acp_error(
                 &coded_error::into_anyhow(PromptError::CannotDelete {
-                    sid: sid.clone(),
+                    sid: sid.to_string(),
                     why,
                 }),
                 error::DELETE_SESSION,
@@ -335,7 +365,9 @@ pub fn delete_session(
     // Single-session discard (this is `session/delete` for one session,
     // never a bulk operation) — not gated on force, same as bulk_act's
     // eligible.len() <= 1 exemption.
-    match gait_ops::session::bulk_act(&gait_dir, &plan, true, true) {
+    match gait_ops::session::bulk_act(
+        gait_dir, &plan, /* confirmed */ true, /* force */ true,
+    ) {
         Ok(_) => responder.respond(DeleteSessionResponse::new()),
         Err(e) => responder.respond_with_error(error::acp_error(&e, error::DELETE_SESSION)),
     }

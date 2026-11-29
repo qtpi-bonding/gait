@@ -44,6 +44,16 @@ pub fn run() {
     let dir = arg_value("--gait-dir").expect("mock_brain: --gait-dir required");
     let dir = std::path::PathBuf::from(dir);
 
+    #[cfg(unix)]
+    if dir.join("mock_ignore_term").exists() {
+        unsafe {
+            // SAFETY: installing SIG_IGN for this test-only child is intentional.
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+        let marker = dir.join(format!("mock_ignoring_term.{}", std::process::id()));
+        std::fs::write(marker, b"").expect("mock_brain: could not write SIGTERM marker");
+    }
+
     // mock_exit_before_init: end without reading BrainInit, as a brain that
     // fails at startup does.
     if dir.join("mock_exit_before_init").exists() {
