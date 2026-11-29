@@ -1,13 +1,24 @@
 use crate::common::*;
 use gait_core::embed::{run_loop, Session};
 use gait_core::embed::{CascadeKillHandle, Diag};
-use gait_core::port::input::ArgSource;
+use gait_core::port::input::{ArgSource, InputEnvelope, TurnSource, TurnStart};
 use gait_core::proto::event_kind;
 use gait_core::proto::gait::log::v1::{payload, turn_result, Event};
 use gait_proto::envelope::{self, EventScope};
 use gait_proto::gait::sandbox::v1::{signal, Append, Diagnostic, Signal};
 use std::path::Path;
 use std::time::{Duration, Instant};
+
+struct DurableStopSource {
+    start: Option<TurnStart>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl TurnSource for DurableStopSource {
+    async fn next(&mut self) -> Option<TurnStart> {
+        self.start.take()
+    }
+}
 
 fn append_tool_call(call_id: &str) -> Signal {
     let body = gait_core::proto::events::tool_call(
@@ -139,6 +150,40 @@ fn assert_cancelled(dir: &Path, sid: &str, sink: &gait_core::embed::RecordingSin
         .unwrap_or_default();
     assert!(diagnostic.contains("brain_exit=signal: 15"), "{diagnostic}");
     events
+}
+
+fn assert_stop_before_brain(dir: &Path, sid: &str, sink: &CauseSink) {
+    assert!(!dir.join("mock_pid").exists());
+    let events =
+        gait_core::session::log::read_events(&gait_core::session::live::log_path(dir, sid))
+            .unwrap();
+    let cancellation = events
+        .iter()
+        .find_map(|event| match event_kind(event) {
+            Some(payload::Kind::CancellationSignal(signal)) => Some(signal),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(cancellation.actor_id, "svc");
+    assert_eq!(cancellation.reason.as_deref(), Some("why"));
+    let run_cancelled = events
+        .iter()
+        .find_map(|event| match event_kind(event) {
+            Some(payload::Kind::RunCancelled(cancelled)) => Some(cancelled),
+            _ => None,
+        })
+        .unwrap();
+    assert!(run_cancelled
+        .final_state
+        .as_ref()
+        .and_then(|state| state.codebase.as_ref())
+        .is_some());
+    assert_eq!(sink.inner.results.len(), 1);
+    assert!(!sink
+        .inner
+        .diagnostics
+        .iter()
+        .any(|(diag, _)| matches!(diag, Diag::Error)));
 }
 
 #[tokio::test]
@@ -340,6 +385,100 @@ async fn stopped_before_first_signal_is_cancelled() {
     .expect("stopping turn timed out");
     assert!(stopper.join().unwrap());
     assert_cancelled(tmp.path(), "stop2", &run.0);
+}
+
+#[tokio::test]
+async fn a_stop_requested_before_the_turn_spawns_no_brain() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_frames(tmp.path(), &[]);
+    let cascade = CascadeKillHandle::new();
+    cascade.kill();
+    let calls = Calls::default();
+    let session = std::sync::Arc::new(Session {
+        id: "stop-before-spawn".into(),
+        gait_dir: tmp.path().to_path_buf(),
+        codebase_path: tmp.path().to_path_buf(),
+        assigned_by: None,
+        repos: mock_repos(&calls),
+    });
+    let mock = std::path::PathBuf::from(env!("CARGO_BIN_EXE_mock_brain"));
+    let mut driver = MockDriver {
+        codebase: tmp.path().to_path_buf(),
+        gait_bin: mock,
+    };
+    let mut sink = cause_sink();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        run_loop(
+            ArgSource::new(None),
+            &mut sink,
+            session,
+            tmp.path(),
+            "stop-before-spawn",
+            &mut driver,
+            Some(&cascade),
+        ),
+    )
+    .await
+    .expect("stopping turn timed out")
+    .expect("run_loop");
+
+    assert_stop_before_brain(tmp.path(), "stop-before-spawn", &sink);
+}
+
+#[tokio::test]
+async fn a_stop_between_the_durable_trigger_and_the_spawn_spawns_no_brain() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_frames(tmp.path(), &[]);
+    let cascade = CascadeKillHandle::new();
+    let callback_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let callback_ran_in_callback = callback_ran.clone();
+    let cascade_in_callback = cascade.clone();
+    let source = DurableStopSource {
+        start: Some(TurnStart::Input {
+            bodies: vec![InputEnvelope::from((
+                gait_core::proto::events::user_text("stop me".into()),
+                None,
+            ))],
+            on_durable: Some(Box::new(move || {
+                callback_ran_in_callback.store(true, std::sync::atomic::Ordering::SeqCst);
+                cascade_in_callback.kill();
+                Ok(())
+            })),
+        }),
+    };
+    let calls = Calls::default();
+    let session = std::sync::Arc::new(Session {
+        id: "stop-after-durable".into(),
+        gait_dir: tmp.path().to_path_buf(),
+        codebase_path: tmp.path().to_path_buf(),
+        assigned_by: None,
+        repos: mock_repos(&calls),
+    });
+    let mock = std::path::PathBuf::from(env!("CARGO_BIN_EXE_mock_brain"));
+    let mut driver = MockDriver {
+        codebase: tmp.path().to_path_buf(),
+        gait_bin: mock,
+    };
+    let mut sink = cause_sink();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        run_loop(
+            source,
+            &mut sink,
+            session,
+            tmp.path(),
+            "stop-after-durable",
+            &mut driver,
+            Some(&cascade),
+        ),
+    )
+    .await
+    .expect("stopping turn timed out")
+    .expect("run_loop");
+
+    assert!(callback_ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_stop_before_brain(tmp.path(), "stop-after-durable", &sink);
 }
 
 #[tokio::test]

@@ -452,7 +452,7 @@ pub(crate) async fn teardown(
         );
     }
     #[cfg(not(feature = "telemetry"))]
-    let _ = (brain_pid, turn_id, model);
+    std::hint::black_box(brain_pid);
 
     // Synthesize a ToolResult for each orphaned ToolCall (brain was killed before
     // it could emit results). Tools that completed already have real results in the
@@ -474,6 +474,42 @@ pub(crate) async fn teardown(
     }
     if !repair_errors.is_empty() {
         anyhow::bail!("orphan repair failed: {repair_errors:?}");
+    }
+
+    settle_turn(
+        sink,
+        &git,
+        codebase,
+        session_id,
+        turn_id,
+        model,
+        log,
+        started,
+        finalized_turn,
+        brain_failed,
+        stopped,
+        early_exit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settle_turn(
+    sink: &mut dyn crate::port::output::TurnSink,
+    git: &crate::turn::SessionGit,
+    codebase: &Path,
+    session_id: &str,
+    turn_id: &str,
+    model: &str,
+    log: &crate::turn::SessionLog,
+    started: &crate::turn::run_lifecycle::StartedTurn,
+    finalized_turn: Option<crate::proto::gait::sandbox::v1::FinalizedTurn>,
+    brain_failed: bool,
+    stopped: bool,
+    early_exit: Option<String>,
+) -> anyhow::Result<crate::proto::gait::log::v1::RunResult> {
+    #[cfg(not(feature = "telemetry"))]
+    {
+        std::hint::black_box((turn_id, model));
     }
 
     if stopped {
@@ -627,6 +663,27 @@ pub(crate) async fn teardown(
     ));
     sink.result(&result);
     Ok(result)
+}
+
+/// Settle a turn which was stopped before a brain could be created.  This is
+/// deliberately synchronous: at this point there is no child to reap and no
+/// in-flight spine work to drain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_stopped_before_brain(
+    sink: &mut dyn crate::port::output::TurnSink,
+    git: &crate::turn::SessionGit,
+    codebase: &Path,
+    session_id: &str,
+    turn_id: &str,
+    model: &str,
+    log: &crate::turn::SessionLog,
+    started: &crate::turn::run_lifecycle::StartedTurn,
+) -> anyhow::Result<crate::proto::gait::log::v1::RunResult> {
+    sink.begin_turn();
+    sink.end_turn();
+    settle_turn(
+        sink, git, codebase, session_id, turn_id, model, log, started, None, false, true, None,
+    )
 }
 
 fn durable_turn_result(

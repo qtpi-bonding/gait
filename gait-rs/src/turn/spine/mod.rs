@@ -46,7 +46,7 @@ pub(crate) use handlers::tool::delegated_target;
 mod relay;
 #[cfg(feature = "telemetry")]
 pub(crate) use relay::emit_agent_reported;
-pub use relay::{relay_brain_turn, SignalSlot};
+pub use relay::{relay_brain_turn, SignalSlot, StopSlot};
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 

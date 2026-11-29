@@ -325,10 +325,10 @@ pub async fn cmd_run(
     let (grace_tx, grace_rx) = tokio::sync::oneshot::channel::<()>();
     {
         use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
+        let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
         let handle = kill_handle.clone();
         tokio::spawn(async move {
-            let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
-            let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
             tokio::select! {
                 _ = sigint.recv() => {}
                 _ = sigterm.recv() => {}

@@ -224,10 +224,19 @@ fn credential_to_wire_json(credential: &gait_auth::ResolvedCredential) -> anyhow
     serde_json::to_string(&value).map_err(Into::into)
 }
 
-/// Shared slot holding the active cascade group for the current turn.
-/// The signal handler (SIGINT/SIGTERM) reads this to call `kill_all()`.
-pub type SignalSlot =
-    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn crate::process::Containment>>>>;
+/// What a [`SignalSlot`] holds: the current turn's cascade group, and whether a
+/// stop was requested. A stop is sticky: it also applies to a brain that has
+/// not been spawned yet, and to every later turn given the same slot.
+#[derive(Default)]
+pub struct StopSlot {
+    pub(crate) stop_requested: bool,
+    pub(crate) group: Option<std::sync::Arc<dyn crate::process::Containment>>,
+}
+pub type SignalSlot = std::sync::Arc<std::sync::Mutex<StopSlot>>;
+
+fn stop_requested(signal_slot: Option<&SignalSlot>) -> bool {
+    signal_slot.is_some_and(|slot| slot.lock().unwrap().stop_requested)
+}
 
 /// State owned exclusively by the relay loop. Handlers never touch it — they
 /// receive `TurnCtx` and return values; only `relay_brain_turn` mutates it.
@@ -400,9 +409,9 @@ async fn relay_brain_turn_inner(
     let group = crate::process::establish(cascade_group_arg);
 
     // Store the group in the signal slot (if provided) so SIGINT/SIGTERM can
-    // reap it. Sequenced: establish → store → run → kill_all → caller clears.
+    // reap it. Sequenced: establish → store → run → kill → caller clears.
     if let Some(slot) = signal_slot {
-        *slot.lock().unwrap() = Some(Arc::clone(&group));
+        slot.lock().unwrap().group = Some(Arc::clone(&group));
     }
     // The spine is the process entry for agent identity: read the identity dir once
     // here and hand the context down. A broken identity dir fails the turn.
@@ -526,11 +535,39 @@ async fn relay_brain_turn_inner(
         .split_once('/')
         .map(|(provider, _)| provider)
         .unwrap_or("");
-    let credential_lease = crate::auth::resolve_credential_lease_result(provider)?;
-    let credential = prepare_credential(provider, credential_lease).await?;
+    if stop_requested(signal_slot) {
+        return lifecycle::record_stopped_before_brain(
+            sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
+        );
+    }
+    let credential_lease = crate::auth::resolve_credential_lease_result(provider);
+    let credential = match credential_lease {
+        Ok(lease) => prepare_credential(provider, lease).await,
+        Err(error) => {
+            if stop_requested(signal_slot) {
+                return lifecycle::record_stopped_before_brain(
+                    sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
+                );
+            }
+            return Err(error.into());
+        }
+    };
+    if stop_requested(signal_slot) {
+        return lifecycle::record_stopped_before_brain(
+            sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
+        );
+    }
+    let credential = credential?;
 
     // ── Spawn brain (enrolled as cascade group leader) ──────────────────────
     let mut child = {
+        let slot_guard = signal_slot.map(|slot| slot.lock().unwrap());
+        if slot_guard.as_ref().is_some_and(|slot| slot.stop_requested) {
+            drop(slot_guard);
+            return lifecycle::record_stopped_before_brain(
+                sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
+            );
+        }
         use tokio::process::Command as TokioCommand;
         let brain_args = brain_argv(
             gait_dir,

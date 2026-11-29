@@ -327,7 +327,7 @@ pub async fn run_loop(
         .await;
         // Clear the cascade slot after each turn (parity with spine.rs:248).
         if let Some(handle) = cascade {
-            *handle.0.lock().unwrap() = None;
+            handle.0.lock().unwrap().group = None;
         }
         match failed {
             Ok(result)
@@ -403,23 +403,31 @@ mod cascade {
     /// that escalation; detached processes survive, and it is a no-op when no
     /// turn is running. The spine, not this handle, records the turn as cancelled.
     ///
-    /// Construct with [`CascadeKillHandle::new`] once (process lifetime), hand a
-    /// clone to the signal handler, and pass `Some(&handle)` to [`run_loop`].
+    /// Stops are sticky: a stop also cancels a brain not yet spawned and every
+    /// later turn using this slot. Construct a fresh handle for each new run.
+    /// Hand a clone to the signal handler and pass `Some(&handle)` to [`run_loop`].
     #[derive(Clone)]
     pub struct CascadeKillHandle(pub(super) SignalSlot);
 
     impl CascadeKillHandle {
         /// Create a handle backed by an empty slot (no group enrolled yet).
         pub fn new() -> Self {
-            Self(std::sync::Arc::new(std::sync::Mutex::new(None)))
+            Self(std::sync::Arc::new(std::sync::Mutex::new(
+                crate::turn::spine::StopSlot::default(),
+            )))
         }
 
         /// Ask the active cascade group to stop: SIGTERM to every enrolled
         /// process, then SIGKILL about 300 ms later. Blocks through that
         /// escalation so a caller that exits right after cannot lose SIGKILL;
-        /// detached processes survive. No-op when no turn is running.
+        /// detached processes survive. The stop is remembered even when no
+        /// turn is running. The slot lock is never held while stopping.
         pub fn kill(&self) {
-            let group = self.0.lock().unwrap().clone();
+            let group = {
+                let mut slot = self.0.lock().unwrap();
+                slot.stop_requested = true;
+                slot.group.clone()
+            };
             if let Some(group) = group {
                 let _ = group.stop();
             }
@@ -502,7 +510,7 @@ mod cascade {
             let group = crate::process::establish(None);
 
             // Store the group into the slot (mirrors relay_brain_turn).
-            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            handle.0.lock().unwrap().group = Some(std::sync::Arc::clone(&group));
 
             // Enrolled child.
             let mut enrolled_cmd = std::process::Command::new("sleep");
@@ -549,7 +557,7 @@ mod cascade {
         fn cascade_kill_sends_sigterm_first() {
             let handle = CascadeKillHandle::new();
             let group = crate::process::establish(None);
-            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            handle.0.lock().unwrap().group = Some(std::sync::Arc::clone(&group));
             let mode = group.handle().unwrap_or_default();
             eprintln!(
                 "cascade mode: {}",
@@ -583,7 +591,7 @@ mod cascade {
 
             let handle = CascadeKillHandle::new();
             let group = crate::process::establish(None);
-            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            handle.0.lock().unwrap().group = Some(std::sync::Arc::clone(&group));
             let mode = group.handle().unwrap_or_default();
             eprintln!(
                 "cascade mode: {}",
@@ -617,7 +625,7 @@ mod cascade {
         fn cascade_kill_leaves_the_group_in_the_slot_for_a_second_kill() {
             let handle = CascadeKillHandle::new();
             let group = crate::process::establish(None);
-            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            handle.0.lock().unwrap().group = Some(std::sync::Arc::clone(&group));
             let mode = group.handle().unwrap_or_default();
             eprintln!(
                 "cascade mode: {}",
@@ -634,7 +642,7 @@ mod cascade {
             let mut child = spawn_script(&group, script, &ready, None).unwrap();
             let ready_ok = wait_ready(&ready);
             handle.kill();
-            assert!(handle.0.lock().unwrap().is_some());
+            assert!(handle.0.lock().unwrap().group.is_some());
             let before_second_kill = std::time::Instant::now();
             handle.kill();
             assert!(before_second_kill.elapsed() >= std::time::Duration::from_millis(250));
@@ -651,7 +659,7 @@ mod cascade {
         fn cascade_kill_spares_a_live_detached_peer() {
             let handle = CascadeKillHandle::new();
             let group = crate::process::establish(None);
-            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            handle.0.lock().unwrap().group = Some(std::sync::Arc::clone(&group));
             let mode = group.handle().unwrap_or_default();
             eprintln!(
                 "cascade mode: {}",
