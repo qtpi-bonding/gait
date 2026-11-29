@@ -28,6 +28,7 @@ pub struct SessionEntry {
     /// token so a prior turn's cause never leaks into the next.
     pub cancel_cause: crate::notice_meta::CauseSlot,
     pub join: Option<std::thread::JoinHandle<()>>,
+    pub stops: Vec<std::thread::JoinHandle<()>>,
     /// True once the turn's response has been handed to the client (or the
     /// turn failed); reset by `set_cascade` at the start of the next prompt.
     pub turn_settled: bool,
@@ -78,6 +79,7 @@ impl SessionMap {
                 cancel: tokio_util::sync::CancellationToken::new(),
                 cancel_cause: Default::default(),
                 join: None,
+                stops: Vec::new(),
                 turn_settled: false,
                 prompt_span: None,
                 seen_idempotency_keys: std::collections::HashSet::new(),
@@ -107,6 +109,7 @@ impl SessionMap {
                     cancel: tokio_util::sync::CancellationToken::new(),
                     cancel_cause: Default::default(),
                     join: None,
+                    stops: Vec::new(),
                     turn_settled: false,
                     prompt_span: None,
                     seen_idempotency_keys: std::collections::HashSet::new(),
@@ -240,7 +243,17 @@ impl SessionMap {
             })
         };
         if let Some(cascade) = cascade.flatten() {
-            self.track(cascade.kill_in_background());
+            let stop = cascade.kill_in_background();
+            if let Some(stop) = stop {
+                let mut guard = self.0.lock().unwrap();
+                if let Some(entry) = guard.get_mut(session_id) {
+                    entry.stops.retain(|handle| !handle.is_finished());
+                    entry.stops.push(stop);
+                } else {
+                    drop(guard);
+                    self.track(Some(stop));
+                }
+            }
         }
     }
 
@@ -330,22 +343,29 @@ impl SessionMap {
         {
             let mut g = self.0.lock().unwrap();
             for e in g.values_mut() {
-                pending.push((e.cascade.take(), e.join.take()));
+                pending.push((
+                    e.cascade.take(),
+                    e.join.take(),
+                    std::mem::take(&mut e.stops),
+                ));
             }
         }
         let mut stops = Vec::new();
-        for (cascade, _) in &pending {
-            if let Some(c) = cascade {
-                stops.push(c.kill_in_background());
+        let mut turns = Vec::new();
+        for (cascade, join, mut entry_stops) in pending {
+            if let Some(c) = cascade
+                && let Some(stop) = c.kill_in_background()
+            {
+                stops.push(stop);
             }
+            stops.append(&mut entry_stops);
+            turns.push(join);
         }
-        for (_, join) in pending {
-            if let Some(j) = join {
-                join_thread(j);
-            }
-        }
-        for stop in stops.into_iter().flatten() {
+        for stop in stops {
             join_thread(stop);
+        }
+        for join in turns.into_iter().flatten() {
+            join_thread(join);
         }
         let tracked = std::mem::take(&mut *self.1.lock().unwrap());
         for handle in tracked {
@@ -381,6 +401,9 @@ impl SessionMap {
         if let Some(cascade) = entry.cascade {
             cascade.kill();
         }
+        for stop in entry.stops {
+            self.track(Some(stop));
+        }
         if let Some(join) = entry.join {
             join_thread(join);
         }
@@ -413,7 +436,8 @@ impl SessionMap {
                 .join
                 .as_ref()
                 .is_none_or(std::thread::JoinHandle::is_finished);
-            if entry.cascade.is_none() && finished {
+            entry.stops.retain(|stop| !stop.is_finished());
+            if entry.cascade.is_none() && finished && entry.stops.is_empty() {
                 let entry = sessions.remove(session_id).unwrap();
                 (entry, false)
             } else {
@@ -426,6 +450,7 @@ impl SessionMap {
                         cancel: entry.cancel.clone(),
                         cancel_cause: entry.cancel_cause.clone(),
                         join: entry.join.take(),
+                        stops: std::mem::take(&mut entry.stops),
                         turn_settled: entry.turn_settled,
                         prompt_span: entry.prompt_span.clone(),
                         seen_idempotency_keys: entry.seen_idempotency_keys.clone(),
@@ -440,6 +465,7 @@ impl SessionMap {
             .cascade
             .and_then(|cascade| cascade.kill_in_background());
         let turn = entry.join;
+        let mut stops = entry.stops;
         if !deferred {
             if let Some(turn) = turn {
                 join_thread(turn);
@@ -457,6 +483,10 @@ impl SessionMap {
         let map = self.clone();
         let sid = session_id.to_owned();
         let handle = std::thread::spawn(move || {
+            stops.retain(|stop| !stop.is_finished());
+            for stop in stops {
+                join_thread(stop);
+            }
             if let Some(stop) = stop {
                 join_thread(stop);
             }
@@ -470,7 +500,16 @@ impl SessionMap {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 work()
             };
-            map.0.lock().unwrap().remove(&sid);
+            let added_stops = map
+                .0
+                .lock()
+                .unwrap()
+                .remove(&sid)
+                .map(|entry| entry.stops)
+                .unwrap_or_default();
+            for added_stop in added_stops {
+                join_thread(added_stop);
+            }
             reply(result);
         });
         self.track(Some(handle));
@@ -488,6 +527,7 @@ impl SessionMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
 
     #[test]
@@ -509,6 +549,65 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         map.remove_then("session", || (), move |_| done_tx.send(()).unwrap());
         assert!(done_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn removal_waits_for_a_stop_still_running() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
+        let (release_tx, release_rx) = mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_thread = Arc::clone(&stopped);
+        let stop = std::thread::spawn(move || {
+            release_rx.recv().unwrap();
+            stopped_thread.store(true, Ordering::SeqCst);
+        });
+        map.0
+            .lock()
+            .unwrap()
+            .get_mut("session")
+            .unwrap()
+            .stops
+            .push(stop);
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let stopped_for_work = Arc::clone(&stopped);
+        map.remove_then(
+            "session",
+            move || stopped_for_work.load(Ordering::SeqCst),
+            move |result| reply_tx.send(result).unwrap(),
+        );
+        assert!(!stopped.load(Ordering::SeqCst));
+        assert!(reply_rx.try_recv().is_err());
+
+        release_tx.send(()).unwrap();
+        assert!(
+            reply_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn drain_waits_for_a_stop_still_running() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_thread = Arc::clone(&stopped);
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stopped_thread.store(true, Ordering::SeqCst);
+        });
+        map.0
+            .lock()
+            .unwrap()
+            .get_mut("session")
+            .unwrap()
+            .stops
+            .push(stop);
+
+        map.drain();
+        assert!(stopped.load(Ordering::SeqCst));
     }
 
     #[test]
