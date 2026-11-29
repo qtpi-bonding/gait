@@ -43,8 +43,10 @@ pub struct ScopeRequest {
 }
 
 /// The motor pathway from a decided tool call to a hand: run the tool and return
-/// `{result, events, denied, whitelist_match_items}`. Implementations differ by WHERE the tool runs (in-process
-/// now; sealed subprocess / spine relay later) but share this contract.
+/// `{result, events, denied, whitelist_match_items}`. The inner `result` is the
+/// tool's own outcome, so a failed call keeps its records; the outer error is a
+/// transport or protocol failure. Implementations differ by WHERE the tool runs
+/// (in-process now; sealed subprocess / spine relay later) but share this contract.
 /// Returns `Vec<Event>` (not `Vec<event::Body>`) — Event is serde-derivable via
 /// pbjson, so Phase 2a can pipe the events over the wire directly.
 ///
@@ -64,7 +66,7 @@ pub trait Synapse: Send + Sync {
         scope: ScopeRequest,
     ) -> Result<
         (
-            serde_json::Value,
+            Result<serde_json::Value, ToolError>,
             Vec<Event>,
             Option<SandboxUnlockItem>,
             Vec<SandboxWhitelistMatchItem>,
@@ -89,7 +91,7 @@ impl Synapse for InProcessSynapse {
         _scope: ScopeRequest,
     ) -> Result<
         (
-            serde_json::Value,
+            Result<serde_json::Value, ToolError>,
             Vec<Event>,
             Option<SandboxUnlockItem>,
             Vec<SandboxWhitelistMatchItem>,
@@ -99,7 +101,7 @@ impl Synapse for InProcessSynapse {
     > {
         let buf = Recorder::buffering();
         let result = tool.execute(args, &buf).await?;
-        Ok((result, buf.take_buffer(), None, vec![], None))
+        Ok((Ok(result), buf.take_buffer(), None, vec![], None))
     }
 }
 
@@ -169,7 +171,7 @@ impl Synapse for RelaySynapse {
         scope: ScopeRequest,
     ) -> Result<
         (
-            serde_json::Value,
+            Result<serde_json::Value, ToolError>,
             Vec<Event>,
             Option<SandboxUnlockItem>,
             Vec<SandboxWhitelistMatchItem>,
@@ -242,16 +244,18 @@ impl Synapse for RelaySynapse {
 
         // The spine and hand set it for every failed code-mode call (see
         // turn/tool_failure.rs).
-        if feedback.is_error.unwrap_or(false) {
+        let result = if feedback.is_error.unwrap_or(false) {
             let message = result_json
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| result_json.to_string());
-            return Err(ToolError::Execute(message));
-        }
+            Err(ToolError::Execute(message))
+        } else {
+            Ok(result_json)
+        };
 
         Ok((
-            result_json,
+            result,
             feedback.events,
             feedback.denied,
             feedback.whitelist_match_items,
@@ -308,7 +312,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(result, serde_json::json!({"k":"v"}));
+        assert_eq!(result.unwrap(), serde_json::json!({"k":"v"}));
         assert_eq!(
             events.len(),
             1,
@@ -382,7 +386,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(result.as_str().unwrap_or(""), "relay-ok");
+        assert_eq!(result.unwrap().as_str().unwrap_or(""), "relay-ok");
         assert!(events.is_empty());
         assert!(denied.is_none());
         assert!(whitelist_items.is_empty());
@@ -437,6 +441,8 @@ mod tests {
                 },
             )
             .await
+            .unwrap()
+            .0
             .unwrap_err();
 
         assert!(matches!(err, ToolError::Execute(_)), "got {err:?}");
@@ -487,16 +493,18 @@ mod tests {
         });
 
         let syn = RelaySynapse { writer };
-        syn.fire(
-            &EchoTool,
-            serde_json::json!({"k": "v"}),
-            ScopeRequest {
-                access: EchoTool.access(),
-                output_presentation: crate::types::OutputPresentation::CodemodeFull,
-            },
-        )
-        .await
-        .unwrap();
+        let (result, ..) = syn
+            .fire(
+                &EchoTool,
+                serde_json::json!({"k": "v"}),
+                ScopeRequest {
+                    access: EchoTool.access(),
+                    output_presentation: crate::types::OutputPresentation::CodemodeFull,
+                },
+            )
+            .await
+            .unwrap();
+        result.unwrap();
     }
 
     #[tokio::test]
