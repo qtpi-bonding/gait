@@ -10,6 +10,7 @@ mod code_mode_failures;
 mod config;
 mod detached_run;
 mod exit_codes;
+mod failed_tool_hand;
 mod gait_min_doc_smoke;
 mod min_composition;
 mod no_daemon_wire;
