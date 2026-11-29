@@ -844,20 +844,26 @@ fn assert_b_has_no_cancel(gait_b: &Path, session_b: &str) {
 }
 
 fn assert_held_exit_did_no_file_work(run: &Run, lines: &Receiver<String>, session_b: &str) {
-    while let Ok(line) = lines.try_recv() {
-        let value: Value = serde_json::from_str(&line).unwrap();
-        if value
-            .get("method")
-            .and_then(Value::as_str)
-            .is_some_and(|method| method.starts_with("fs/"))
-        {
-            panic!("held exit sent a file request: {line}");
+    loop {
+        match lines.recv_timeout(Duration::from_secs(10)) {
+            Ok(line) => {
+                let value: Value = serde_json::from_str(&line).unwrap();
+                if value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(|method| method.starts_with("fs/"))
+                {
+                    panic!("held exit sent a file request: {line}");
+                }
+                assert_ne!(
+                    value.get("id"),
+                    Some(&serde_json::json!(11)),
+                    "held exit completed B's request: {line}"
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => panic!("client stdout did not close"),
         }
-        assert_ne!(
-            value.get("id"),
-            Some(&serde_json::json!(11)),
-            "held exit completed B's request: {line}"
-        );
     }
     assert!(
         !run.gait_b.join("mock_feedback").exists(),
