@@ -4,6 +4,7 @@
 //! The integration tests that cannot share this process keep their own
 //! [[test]] target, listed in Cargo.toml with their reasons.
 
+mod config_refusal;
 mod fs_read_fails;
 mod lifecycle;
 mod load;
