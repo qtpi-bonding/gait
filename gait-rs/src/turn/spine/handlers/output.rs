@@ -69,17 +69,11 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     }
                 }
             };
-            // Under `min` (no `code-mode` feature) `gait_codemode` isn't
-            // linked, but `CodemodeFull` is a plain-data enum variant that
-            // still exists structurally — this branch is simply unreachable
-            // in practice (no Code Mode tool is ever dispatched, see Task
-            // 6c). Mirror `gait_codemode::Limits::default().max_output_bytes`
-            // locally so behavior stays identical to the real dependency.
-            #[cfg(feature = "code-mode")]
-            let max_bytes = gait_codemode::Limits::default().max_output_bytes;
-            #[cfg(not(feature = "code-mode"))]
-            let max_bytes: usize = 4 * 1024 * 1024;
-            match crate::tools::archive_and_prepare_full_value(original, path, max_bytes) {
+            match crate::tools::archive_and_prepare_full_value(
+                original,
+                path,
+                crate::tools::code_mode_max_output_bytes(),
+            ) {
                 Ok(full_value) => {
                     feedback.result = feedback_result(full_value).result;
                     feedback

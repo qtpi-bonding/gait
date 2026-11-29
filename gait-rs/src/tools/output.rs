@@ -10,6 +10,18 @@ const FULL_OUTPUT_MARKER_PREFIX: &str = "[full output: ";
 const FULL_OUTPUT_ID_PREFIX_CHARS: usize = 8;
 const SECTION_SEPARATOR_BYTES: usize = "\n\n".len();
 
+/// The Code Mode output limit in bytes.
+pub(crate) fn code_mode_max_output_bytes() -> usize {
+    #[cfg(feature = "code-mode")]
+    {
+        gait_codemode::Limits::default().max_output_bytes
+    }
+    #[cfg(not(feature = "code-mode"))]
+    {
+        4 * 1024 * 1024
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FullOutput {
     pub path: PathBuf,
@@ -212,6 +224,9 @@ fn text_head_tail(text: &str, budget: usize) -> String {
         "\n... {} bytes omitted ...\n",
         text.len().saturating_sub(budget)
     );
+    if marker.len() >= budget {
+        return marker.chars().take(budget).collect();
+    }
     let retained = budget.saturating_sub(marker.len());
     let mut head_end = retained / 2;
     while head_end > 0 && !text.is_char_boundary(head_end) {
@@ -222,6 +237,38 @@ fn text_head_tail(text: &str, budget: usize) -> String {
         tail_start += 1;
     }
     format!("{}{}{}", &text[..head_end], marker, &text[tail_start..])
+}
+
+/// A script's error for a failed call that left partial output in `path`.
+pub(crate) fn failure_with_partial_output(what: &str, path: &Path, max_bytes: usize) -> String {
+    let unreadable = || {
+        text_head_tail(
+            &format!(
+                "{what}\n[partial output at {} could not be read]",
+                path.display()
+            ),
+            max_bytes,
+        )
+    };
+    let bytes = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(_) => return unreadable(),
+    };
+    let full = FullOutput {
+        path: path.to_path_buf(),
+        bytes,
+    };
+    let header = format!(
+        "{what}\n[partial output: {} ({} bytes)]\n",
+        path.display(),
+        bytes
+    );
+    let body_budget = max_bytes.saturating_sub(header.len());
+    let body = match read_full_output_preview(&full, body_budget) {
+        Ok(body) => body,
+        Err(_) => return unreadable(),
+    };
+    text_head_tail(&(header + &body), max_bytes)
 }
 
 pub(crate) fn model_text_for_inline(text: &str, full_output: &FullOutput) -> String {
@@ -394,6 +441,52 @@ mod tests {
         assert!(err
             .to_string()
             .contains("exceeds the Code Mode output limit"));
+    }
+
+    #[test]
+    fn failure_with_partial_output_includes_short_file_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let what = "[grep error: bad pattern]";
+        assert_eq!(
+            failure_with_partial_output(what, &path, 400),
+            format!(
+                "{what}\n[partial output: {} (8 bytes)]\none\ntwo\n",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn failure_with_partial_output_bounds_large_and_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        std::fs::write(
+            &path,
+            "FIRST\n".to_owned() + &"middle\n".repeat(100) + "LAST\n",
+        )
+        .unwrap();
+        let result = failure_with_partial_output("what failed", &path, 400);
+        assert!(result.len() <= 400);
+        assert!(result.contains("what failed"));
+        assert!(result.contains(&path.display().to_string()));
+        assert!(result.contains("FIRST"));
+        assert!(result.contains("LAST"));
+        assert!(result.contains("bytes omitted"));
+
+        let invalid = dir.path().join("invalid.txt");
+        std::fs::write(&invalid, vec![0xff; 300]).unwrap();
+        assert!(failure_with_partial_output("what failed", &invalid, 400).len() <= 400);
+    }
+
+    #[test]
+    fn failure_with_partial_output_reports_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.txt");
+        let result = failure_with_partial_output("what failed", &path, 400);
+        assert!(result.contains("what failed"));
+        assert!(result.contains("could not be read"));
     }
 
     #[test]

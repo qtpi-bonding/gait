@@ -136,13 +136,9 @@ impl Tool for ShellTool {
                                 || scope.readable.iter().any(|r| dir.starts_with(r))
                                 || scope.writable.iter().any(|w| dir.starts_with(w));
                             if !in_scope {
-                                return Ok(serde_json::json!({
-                                    "output": format!(
-                                        "cd: outside sandbox scope: {}",
-                                        dir.display()
-                                    ),
-                                    "exit_code": 1,
-                                }));
+                                let error = format!("cd: outside sandbox scope: {}", dir.display());
+                                let model = serde_json::json!({ "output": error, "exit_code": 1 });
+                                return Err(ToolError::Failed { model, error });
                             }
                         }
                         // Record via the Recorder: appends a plain historical `Cwd` event to
@@ -155,10 +151,9 @@ impl Tool for ShellTool {
                         dir
                     }
                     _ => {
-                        return Ok(serde_json::json!({
-                            "output": format!("cd: no such directory: {}", req),
-                            "exit_code": 1,
-                        }))
+                        let error = format!("cd: no such directory: {}", req);
+                        let model = serde_json::json!({ "output": error, "exit_code": 1 });
+                        return Err(ToolError::Failed { model, error });
                     }
                 }
             }
@@ -343,7 +338,6 @@ impl Tool for ShellTool {
             }
             h1.await.expect("stdout drain task panicked");
             h2.await.expect("stderr drain task panicked");
-            out_file.flush().await.ok();
             let status = child
                 .wait()
                 .await
@@ -356,6 +350,8 @@ impl Tool for ShellTool {
             _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => None,
         };
         crate::process::scope::clear_active();
+        // The spool file must be complete on both paths before it is read.
+        out_file.flush().await.ok();
 
         let (status, total, mut tail) = match outcome {
             Some(r) => r?,
@@ -372,10 +368,16 @@ impl Tool for ShellTool {
                     out_path.display(),
                     cwd.display()
                 );
-                return Ok(serde_json::json!({
+                let model = serde_json::json!({
                     "output": msg,
                     "exit_code": 124,
-                }));
+                });
+                let error = crate::tools::failure_with_partial_output(
+                    &format!("{msg}\n[exit 124]"),
+                    &out_path,
+                    crate::tools::code_mode_max_output_bytes(),
+                );
+                return Err(ToolError::Failed { model, error });
             }
         };
 

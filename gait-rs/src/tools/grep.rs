@@ -219,7 +219,16 @@ fn grep_error_result(
     output
         .flush()
         .map_err(|write_error| ToolError::Internal(write_error.into()))?;
-    Ok(Value::String(format!("[grep error: {error}]")))
+    let msg = format!("[grep error: {error}]");
+    let failure = crate::tools::failure_with_partial_output(
+        &msg,
+        output_path,
+        crate::tools::code_mode_max_output_bytes(),
+    );
+    Err(ToolError::Failed {
+        model: Value::String(msg),
+        error: failure,
+    })
 }
 
 #[async_trait::async_trait]
