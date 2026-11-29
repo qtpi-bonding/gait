@@ -33,6 +33,7 @@ fn scope(code: &Path, read_all: bool, extra: &[&Path]) -> Scope {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     gait: &Path,
     code: &Path,
@@ -153,6 +154,10 @@ fn grep_with_a_bad_pattern() {
     );
     let model = result(&m).as_str().unwrap().to_owned();
     assert!(model.starts_with("[grep error: Invalid regex pattern: ") && model.ends_with(']'));
+    assert_eq!(
+        std::fs::read_to_string(spool(gait.path(), "m")).unwrap(),
+        format!("\n{model}\n")
+    );
     let s = run(
         gait.path(),
         code.path(),
@@ -184,6 +189,10 @@ fn grep_with_a_bad_include_glob() {
     );
     let model = result(&m).as_str().unwrap().to_owned();
     assert!(model.starts_with("[grep error: Invalid include glob: "));
+    assert_eq!(
+        std::fs::read_to_string(spool(gait.path(), "m")).unwrap(),
+        format!("\n{model}\n")
+    );
     let s = run(
         gait.path(),
         code.path(),
@@ -233,6 +242,13 @@ fn grep_timeout_keeps_partial_matches() {
     assert_eq!(
         result(&m),
         "[grep error: ripgrep search timed out after 1s]"
+    );
+    assert_eq!(
+        std::fs::read_to_string(spool(gait.path(), "m")).unwrap(),
+        format!(
+            "a.txt:1:needle-partial\n\n{}\n",
+            result(&m).as_str().unwrap()
+        )
     );
     let s = run(
         gait.path(),
@@ -420,6 +436,21 @@ fn timeout_shell(seal: bool) {
     assert_pair(&m, &s, result(&m), &expected_script_output);
     assert!(result(&s).as_str().unwrap().contains("partial-line"));
     assert!(result(&s).as_str().unwrap().contains("[exit 124]"));
+    if seal {
+        for feedback in [&m, &s] {
+            assert!(feedback.events.iter().any(|event| {
+                matches!(
+                    event.body.as_ref(),
+                    Some(event::Body::Payload(payload))
+                        if matches!(
+                            payload.kind.as_ref(),
+                            Some(gait_proto::gait::log::v1::payload::Kind::SandboxApplied(applied))
+                                if applied.enforcement == 1
+                        )
+                )
+            }));
+        }
+    }
     drop(held);
     std::fs::remove_file(code.path().join("held.pid")).unwrap();
 }

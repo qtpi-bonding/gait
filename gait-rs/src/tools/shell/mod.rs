@@ -350,17 +350,20 @@ impl Tool for ShellTool {
             _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => None,
         };
         crate::process::scope::clear_active();
+        if outcome.is_none() {
+            // Timeout: kill before flushing so a stalled spool write cannot delay
+            // terminating the command subtree.
+            scope.kill();
+        }
         // The spool file must be complete on both paths before it is read.
         out_file.flush().await.ok();
 
         let (status, total, mut tail) = match outcome {
             Some(r) => r?,
             None => {
-                // Timeout: SIGKILL the whole subtree (sh + any children) and return
-                // a real result so the brain continues. Partial output (if any) is in
-                // the session output file; we do not await the drain (the pipe may never EOF if a
-                // grandchild holds it open).
-                scope.kill();
+                // Timeout: the model reads a real result, so the brain continues. Partial
+                // output (if any) is in the session output file; we do not await the drain
+                // (the pipe may never EOF if a grandchild holds it open).
                 let msg = format!(
                     "[shell: killed after {timeout_secs}s — command exceeded the configured \
                      timeout. If this command is expected to run long, re-run with detached:true \

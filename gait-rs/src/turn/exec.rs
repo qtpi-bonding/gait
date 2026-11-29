@@ -853,6 +853,60 @@ mod synapse_routing_tests {
         }
     }
 
+    struct BrainFailedTool;
+    #[async_trait::async_trait]
+    impl Tool for BrainFailedTool {
+        fn name(&self) -> &str {
+            "brain_failed"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters(&self) -> &serde_json::Value {
+            static P: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            P.get_or_init(|| serde_json::json!({"type":"object"}))
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _rec: &dyn crate::types::Rec,
+        ) -> Result<serde_json::Value, crate::tools::ToolError> {
+            Err(crate::tools::ToolError::Failed {
+                model: serde_json::json!("seen by model"),
+                error: "thrown".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_brain_tool_failure_uses_caller_presentation() {
+        let recorder = crate::proto::Recorder::buffering();
+        let model = execute_capability_raw(
+            &BrainFailedTool,
+            serde_json::json!({}),
+            &recorder,
+            None,
+            crate::types::OutputPresentation::ModelPreview,
+        )
+        .await
+        .unwrap();
+        assert_eq!(model.value, serde_json::json!("seen by model"));
+
+        let script = execute_capability_raw(
+            &BrainFailedTool,
+            serde_json::json!({}),
+            &recorder,
+            None,
+            crate::types::OutputPresentation::CodemodeFull,
+        )
+        .await;
+        let script_error = match script {
+            Ok(_) => panic!("script failure unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert_eq!(script_error.to_string(), "thrown");
+    }
+
     #[tokio::test]
     async fn world_tool_events_are_recorded_by_caller() {
         let dir = tempdir().unwrap();

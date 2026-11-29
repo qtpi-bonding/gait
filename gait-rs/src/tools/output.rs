@@ -177,7 +177,12 @@ pub(crate) fn full_output_ref_from_value(
     full_output_ref_from_text(text, gait_dir, session_id)
 }
 
-fn read_full_output_preview(full_output: &FullOutput, budget: usize) -> std::io::Result<String> {
+/// Read the head, omission marker, and tail using a byte budget for the file
+/// reads. The lossy conversion may expand the resulting text beyond `budget`.
+fn read_full_output_preview_unbounded(
+    full_output: &FullOutput,
+    budget: usize,
+) -> std::io::Result<String> {
     if full_output.bytes as usize <= budget {
         return Ok(String::from_utf8_lossy(&std::fs::read(&full_output.path)?).into_owned());
     }
@@ -204,12 +209,16 @@ fn read_full_output_preview(full_output: &FullOutput, budget: usize) -> std::io:
     file.seek(std::io::SeekFrom::End(-(tail_budget as i64)))?;
     let mut tail = vec![0; tail_budget];
     file.read_exact(&mut tail)?;
-    let mut preview = format!(
+    Ok(format!(
         "{}{}{}",
         String::from_utf8_lossy(&head),
         marker,
         String::from_utf8_lossy(&tail)
-    );
+    ))
+}
+
+fn read_full_output_preview(full_output: &FullOutput, budget: usize) -> std::io::Result<String> {
+    let mut preview = read_full_output_preview_unbounded(full_output, budget)?;
     while preview.len() > budget {
         preview.pop();
     }
@@ -264,7 +273,7 @@ pub(crate) fn failure_with_partial_output(what: &str, path: &Path, max_bytes: us
         bytes
     );
     let body_budget = max_bytes.saturating_sub(header.len());
-    let body = match read_full_output_preview(&full, body_budget) {
+    let body = match read_full_output_preview_unbounded(&full, body_budget) {
         Ok(body) => body,
         Err(_) => return unreadable(),
     };
@@ -478,6 +487,38 @@ mod tests {
         let invalid = dir.path().join("invalid.txt");
         std::fs::write(&invalid, vec![0xff; 300]).unwrap();
         assert!(failure_with_partial_output("what failed", &invalid, 400).len() <= 400);
+    }
+
+    #[test]
+    fn failure_partial_output_keeps_tail_with_invalid_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid-tail.txt");
+        let mut bytes = b"FIRST\n".to_vec();
+        bytes.extend(std::iter::repeat_n(0xff, 10_000));
+        bytes.extend_from_slice(b"\nLAST\n");
+        std::fs::write(&path, bytes).unwrap();
+
+        let result = failure_with_partial_output("what failed", &path, 400);
+        assert!(result.len() <= 400);
+        assert!(result.contains("FIRST"));
+        assert!(result.contains("bytes omitted"));
+        assert!(result.ends_with("\nLAST\n"));
+    }
+
+    #[test]
+    fn failure_partial_output_keeps_tail_at_multibyte_cut_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multibyte-tail.txt");
+        let text = format!("FIRST\n{}\nLAST\n", "é".repeat(10_000));
+        std::fs::write(&path, text).unwrap();
+
+        for limit in [400, 401, 402, 403] {
+            let result = failure_with_partial_output("what failed", &path, limit);
+            assert!(result.len() <= limit);
+            assert!(result.contains("FIRST"));
+            assert!(result.contains("bytes omitted"));
+            assert!(result.ends_with("\nLAST\n"));
+        }
     }
 
     #[test]
