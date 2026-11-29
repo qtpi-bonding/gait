@@ -54,11 +54,9 @@ impl gait_core::embed::FsDelegate for AcpFsDelegate {
         let req = ReadTextFileRequest::new(self.session_id.clone(), path.to_path_buf());
         match self.cx.send_request(req).block_task().await {
             Ok(resp) => Ok(Some(resp.content)),
-            // Error -> empty/new-file (proceed). The editor errors when reading a
-            // not-yet-created file; treating that as "no buffer" is what lets gait
-            // create new files. A genuine transport failure still surfaces
-            // downstream (failed edit-anchor match, or the write-back below).
-            Err(_) => Ok(None),
+            // Only the client's explicit missing-resource answer means new file.
+            Err(e) if e.code == agent_client_protocol::ErrorCode::ResourceNotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
     }
 
