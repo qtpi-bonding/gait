@@ -42,6 +42,7 @@ pub struct SessionEntry {
 pub struct SessionMap(
     Arc<Mutex<HashMap<String, SessionEntry>>>,
     Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    Arc<Mutex<()>>,
 );
 
 fn join_thread(join: std::thread::JoinHandle<()>) {
@@ -398,7 +399,14 @@ impl SessionMap {
             let mut sessions = self.0.lock().unwrap();
             let Some(entry) = sessions.get_mut(session_id) else {
                 drop(sessions);
-                reply(work());
+                let result = {
+                    let _work_lock = self
+                        .2
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    work()
+                };
+                reply(result);
                 return;
             };
             let finished = entry
@@ -436,7 +444,14 @@ impl SessionMap {
             if let Some(turn) = turn {
                 join_thread(turn);
             }
-            reply(work());
+            let result = {
+                let _work_lock = self
+                    .2
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                work()
+            };
+            reply(result);
             return;
         }
         let map = self.clone();
@@ -448,7 +463,13 @@ impl SessionMap {
             if let Some(turn) = turn {
                 join_thread(turn);
             }
-            let result = work();
+            let result = {
+                let _work_lock = map
+                    .2
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                work()
+            };
             map.0.lock().unwrap().remove(&sid);
             reply(result);
         });
@@ -506,6 +527,51 @@ mod tests {
         map.drain();
         assert!(done_rx.try_recv().is_ok());
         assert!(map.resolve("session").is_none());
+    }
+
+    #[test]
+    fn removal_works_never_overlap() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session-1".into(), PathBuf::from("/g"));
+        map.insert(PathBuf::from("/g"), "session-2".into(), PathBuf::from("/g"));
+
+        let (release_1_tx, release_1_rx) = mpsc::channel();
+        let (release_2_tx, release_2_rx) = mpsc::channel();
+        map.set_turn_thread(
+            "session-1",
+            std::thread::spawn(move || release_1_rx.recv().unwrap()),
+        );
+        map.set_turn_thread(
+            "session-2",
+            std::thread::spawn(move || release_2_rx.recv().unwrap()),
+        );
+
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let maximum = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (reply_tx, reply_rx) = mpsc::channel();
+        for session_id in ["session-1", "session-2"] {
+            let running = Arc::clone(&running);
+            let maximum = Arc::clone(&maximum);
+            let reply_tx = reply_tx.clone();
+            map.remove_then(
+                session_id,
+                move || {
+                    let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    maximum.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                },
+                move |_| reply_tx.send(()).unwrap(),
+            );
+        }
+
+        release_1_tx.send(()).unwrap();
+        release_2_tx.send(()).unwrap();
+        map.drain();
+
+        assert_eq!(maximum.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(reply_rx.try_recv().is_ok());
+        assert!(reply_rx.try_recv().is_ok());
     }
 
     #[test]
