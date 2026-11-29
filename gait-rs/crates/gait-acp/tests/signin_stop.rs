@@ -460,7 +460,7 @@ impl Run {
         );
     }
 
-    fn finish_refresh(mut self, session_id: &str) {
+    fn finish_refresh(&mut self, session_id: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -507,8 +507,14 @@ impl Run {
 impl Drop for Run {
     fn drop(&mut self) {
         if let Some(pid) = self.brain_pid {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            let still_brain = match fs::read(format!("/proc/{pid}/cmdline")) {
+                Ok(cmdline) => String::from_utf8_lossy(&cmdline).contains("mock_brain_acp"),
+                Err(_) => false,
+            };
+            if still_brain {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
             }
         }
         if self.child.try_wait().unwrap().is_none() {
@@ -634,12 +640,8 @@ fn start_client(run: &mut Run) -> ClientIo {
         }
     });
     let mut client = ClientIo { stdin, lines: rx };
-    writeln!(
-        client.stdin,
-        "{}",
-        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}}"#
-    )
-    .unwrap();
+    let initialize = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"elicitation":{"form":{}}}}}"#;
+    writeln!(client.stdin, "{initialize}").unwrap();
     client.stdin.flush().unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -794,9 +796,8 @@ fn a_signal_cancels_no_turn_waiting_on_the_client() {
     );
     run.proxy.release.send(()).unwrap();
     drop(client);
-    let gait_b = run.gait_b.clone();
     run.finish_refresh(&session_id);
-    assert_b_has_no_cancel(&gait_b, &session_b);
+    assert_b_has_no_cancel(&run.gait_b, &session_b);
 }
 
 #[test]
@@ -834,9 +835,8 @@ fn a_signalled_brain_during_the_refresh_wait_records_no_cancel() {
     );
     run.proxy.release.send(()).unwrap();
     drop(client);
-    let gait_b = run.gait_b.clone();
     run.finish_refresh(&session_id);
-    assert_b_has_no_cancel(&gait_b, &session_b);
+    assert_b_has_no_cancel(&run.gait_b, &session_b);
 }
 
 #[test]
