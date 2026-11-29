@@ -99,13 +99,23 @@ pub fn resolve(gait_dir: &Path, codebase: &Path) -> anyhow::Result<serde_json::V
 // + lenient-parse behavior.
 // -----------------------------------------------------------------------------
 
-/// Read `gait.jsonc` as a JSON object. Missing file → empty object.
+/// Read `gait.jsonc` as a JSON object. Only a missing file is empty; an
+/// unreadable file is an error.
 /// Comments are stripped before parsing. A present-but-malformed file is a
 /// hard error (caller decides whether to render the conflict or fall back)
 /// — this is the bug-fix flip: the pre-fix code dropped the file on any
 /// parse error and silently produced an empty object.
 fn read_config_object(path: &Path) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
-    let raw = std::fs::read_to_string(path).unwrap_or_else(|_| "{}".into());
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+        Err(e) => {
+            return Err(coded_error::into_anyhow(OpError::Conflict(format!(
+                "read {}: {e}",
+                path.display()
+            ))));
+        }
+    };
     let stripped = gait_state::config::strip_jsonc_comments(&raw);
     let val: serde_json::Value = serde_json::from_str(&stripped).map_err(|e| {
         coded_error::into_anyhow(OpError::Conflict(format!(
@@ -301,6 +311,43 @@ mod tests {
         );
         let after = std::fs::read_to_string(dir.path().join("gait.jsonc")).unwrap();
         assert_eq!(after, original, "set must not clobber on non-object root");
+    }
+
+    #[test]
+    fn set_leaves_a_config_that_cannot_be_read_unchanged() {
+        let dir = ws();
+        let path = dir.path().join("gait.jsonc");
+        let original = b"{\n  // \xff\n  \"model\": \"a/b\"\n}\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = set(dir.path(), "max_iter", serde_json::json!(50)).unwrap_err();
+        assert!(
+            matches!(
+                coded_error::downcast_ref::<OpError>(&err),
+                Some(OpError::Conflict(_))
+            ),
+            "unreadable config must surface as Conflict, got {err:?}"
+        );
+        assert!(format!("{err:#}").contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn get_fails_on_a_config_that_cannot_be_read() {
+        let dir = ws();
+        let path = dir.path().join("gait.jsonc");
+        let original = b"{\n  // \xff\n  \"model\": \"a/b\"\n}\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = get(dir.path(), "max_iter").unwrap_err();
+        assert!(
+            matches!(
+                coded_error::downcast_ref::<OpError>(&err),
+                Some(OpError::Conflict(_))
+            ),
+            "unreadable config must surface as Conflict, got {err:?}"
+        );
+        assert!(format!("{err:#}").contains(&path.display().to_string()));
     }
 
     #[test]

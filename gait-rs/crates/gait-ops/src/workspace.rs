@@ -1,5 +1,6 @@
 //! Workspace verbs: `link` (write a .gaitref pointer), `init` (scaffold a gait-dir).
 use crate::OpError;
+use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -57,14 +58,39 @@ pub struct InitOutcome {
 /// callers that want to initialize a gait-dir without the git init / staging /
 /// commit steps.
 #[doc(hidden)]
-pub fn run_init(gait_dir: &Path) -> std::io::Result<()> {
+pub fn run_init(gait_dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(gait_dir)?;
     scaffold_gait_dir(gait_dir)
 }
 
+/// Append to the `.gitignore` at `path` each of `entries` it lacks, and say
+/// whether it was written. Only a missing file is empty: on any other read
+/// error nothing is written.
+fn merge_gitignore(path: &Path, entries: &[&str]) -> anyhow::Result<bool> {
+    let mut content = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        read => read.with_context(|| format!("read {}", path.display()))?,
+    };
+    let mut changed = false;
+    for entry in entries {
+        if !content.lines().any(|line| line.trim() == entry.trim()) {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(entry);
+            content.push('\n');
+            changed = true;
+        }
+    }
+    if changed {
+        std::fs::write(path, content)?;
+    }
+    Ok(changed)
+}
+
 /// Create the empty, editable layer affordances in the gait-dir (idempotent,
 /// never clobbers) and ensure USER.md and sessions/ are gitignored.
-pub(crate) fn scaffold_gait_dir(gait_dir: &Path) -> std::io::Result<()> {
+pub(crate) fn scaffold_gait_dir(gait_dir: &Path) -> anyhow::Result<()> {
     // agents/default/ — Phase 4 directory form
     let default_identity_dir = gait_dir.join("agents").join("default");
     std::fs::create_dir_all(&default_identity_dir)?;
@@ -166,23 +192,8 @@ pub(crate) fn scaffold_gait_dir(gait_dir: &Path) -> std::io::Result<()> {
     }
 
     // .gitignore — merge required entries, no duplicates
-    let gi_path = gait_dir.join(".gitignore");
-    let mut gi = std::fs::read_to_string(&gi_path).unwrap_or_default();
     let required = [".active/", "USER.md", ".gait-ws.lock", "local-runners/"];
-    let mut changed = false;
-    for entry in &required {
-        if !gi.lines().any(|l| l.trim() == *entry) {
-            if !gi.is_empty() && !gi.ends_with('\n') {
-                gi.push('\n');
-            }
-            gi.push_str(entry);
-            gi.push('\n');
-            changed = true;
-        }
-    }
-    if changed {
-        std::fs::write(&gi_path, &gi)?;
-    }
+    merge_gitignore(&gait_dir.join(".gitignore"), &required)?;
 
     Ok(())
 }
@@ -282,7 +293,7 @@ pub fn init(params: InitParams) -> anyhow::Result<InitOutcome> {
         .traces
         .init_workspace(&gait_dir)?;
 
-    scaffold_gait_dir(&gait_dir).map_err(anyhow::Error::from)?;
+    scaffold_gait_dir(&gait_dir)?;
 
     // Stage and initial commit via git2
     let repo = git2::Repository::open(&gait_dir).map_err(anyhow::Error::from)?;
@@ -331,15 +342,7 @@ pub fn init(params: InitParams) -> anyhow::Result<InitOutcome> {
     if let Some(repo_root) = &codebase_repo {
         if let Some(line) = gitignore_line_for(repo_root, &gait_dir) {
             let gi_path = repo_root.join(".gitignore");
-            let existing = std::fs::read_to_string(&gi_path).unwrap_or_default();
-            if !existing.lines().any(|l| l.trim() == line.trim()) {
-                let mut out = existing;
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str(&line);
-                out.push('\n');
-                std::fs::write(&gi_path, out).map_err(anyhow::Error::from)?;
+            if merge_gitignore(&gi_path, &[&line])? {
                 gitignored = true;
                 gitignore_line = Some(line.trim().to_string());
                 gitignore_path = Some(gi_path);
@@ -360,6 +363,16 @@ pub fn init(params: InitParams) -> anyhow::Result<InitOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn init_in_codebase() -> (tempfile::TempDir, anyhow::Result<InitOutcome>) {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        let result = init(InitParams {
+            path: repo.path().join("gait-home"),
+            force: true,
+        });
+        (repo, result)
+    }
 
     #[test]
     fn global_gait_home_is_not_a_workspace_target() {
@@ -520,6 +533,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scaffold_leaves_a_gitignore_that_cannot_be_read_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".gitignore");
+        let original = b"keep-me\n\xff\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = scaffold_gait_dir(dir.path()).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn scaffold_keeps_the_gitignore_content() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "mine").unwrap();
+
+        scaffold_gait_dir(dir.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+            "mine\n.active/\nUSER.md\n.gait-ws.lock\nlocal-runners/\n"
+        );
+    }
+
     mod init_tests {
         use super::*;
 
@@ -602,6 +640,55 @@ mod tests {
             let gi = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
             assert_eq!(gi.matches("USER.md").count(), 1, "USER.md appears once");
             assert_eq!(gi.matches(".active/").count(), 1, ".active/ appears once");
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn init_leaves_a_codebase_gitignore_that_cannot_be_read_unchanged() {
+            let repo = tempfile::tempdir().unwrap();
+            git2::Repository::init(repo.path()).unwrap();
+            let path = repo.path().join(".gitignore");
+            let original = b"keep-me\n\xff\n";
+            std::fs::write(&path, original).unwrap();
+
+            let err = init(InitParams {
+                path: repo.path().join("gait-home"),
+                force: true,
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(&path.display().to_string()));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn init_creates_a_missing_codebase_gitignore() {
+            let (repo, result) = init_in_codebase();
+            let outcome = result.unwrap();
+            assert!(outcome.gitignored);
+            assert_eq!(
+                std::fs::read_to_string(repo.path().join(".gitignore")).unwrap(),
+                "gait-home/\n"
+            );
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn init_keeps_the_codebase_gitignore_content() {
+            let repo = tempfile::tempdir().unwrap();
+            git2::Repository::init(repo.path()).unwrap();
+            std::fs::write(repo.path().join(".gitignore"), "target").unwrap();
+
+            init(InitParams {
+                path: repo.path().join("gait-home"),
+                force: true,
+            })
+            .unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(repo.path().join(".gitignore")).unwrap(),
+                "target\ngait-home/\n"
+            );
         }
     }
 
