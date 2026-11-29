@@ -1160,7 +1160,6 @@ mod tests {
 
     #[test]
     fn a_settle_waits_past_its_limit_until_the_refreshed_token_is_saved() {
-        use gait_auth::store::CredentialStore;
         use gait_auth::{AuthContext, AuthMethod};
 
         let runtime = std::sync::Arc::new(
@@ -1221,7 +1220,6 @@ mod tests {
 
         let map = SessionMap::new();
         map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
-        let thread_map = map.clone();
         let thread_runtime = runtime.clone();
         let thread_auth = auth;
         let thread_path = auth_path.clone();
@@ -1233,7 +1231,6 @@ mod tests {
                     .await
                     .unwrap();
             });
-            drop(thread_map);
         });
         map.set_turn_thread("session", turn);
 
@@ -1248,12 +1245,9 @@ mod tests {
         }
         drop(map.settle_guard(Duration::from_millis(50), gate));
 
-        let store = runtime.block_on(async {
-            let store = gait_state::auth_store::FileCredentialStore::new(auth_path);
-            let guard = store.lock().await.unwrap();
-            guard.read("openai-signin").unwrap().unwrap()
-        });
-        assert_eq!(store.secret["tokens"]["refresh_token"], "new-refresh");
+        let auth_json = std::fs::read_to_string(auth_path).unwrap();
+        assert!(auth_json.contains("new-refresh"));
+        assert!(!auth_json.contains("old-refresh"));
         assert!(map.0.lock().unwrap().get("session").unwrap().join.is_none());
     }
 

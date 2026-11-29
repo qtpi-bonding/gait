@@ -79,14 +79,19 @@ impl Proxy {
     }
 }
 
-fn git_repo(path: &Path) {
+fn git_repo(path: &Path, home: &Path) {
     fs::create_dir_all(path).unwrap();
-    Command::new("git")
+    let init_status = Command::new("git")
         .args(["init", "-q"])
         .current_dir(path)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("XDG_CONFIG_HOME")
         .status()
         .unwrap();
-    Command::new("git")
+    assert!(init_status.success(), "git init failed: {init_status}");
+    let commit_status = Command::new("git")
         .args([
             "-c",
             "user.name=t",
@@ -98,8 +103,16 @@ fn git_repo(path: &Path) {
             "init",
         ])
         .current_dir(path)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("XDG_CONFIG_HOME")
         .status()
         .unwrap();
+    assert!(
+        commit_status.success(),
+        "git commit failed: {commit_status}"
+    );
 }
 
 struct Run {
@@ -123,8 +136,8 @@ impl Run {
         fs::create_dir_all(&gait_dir).unwrap();
         fs::set_permissions(&gait_home, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&gait_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        git_repo(&gait_dir);
-        git_repo(&repo);
+        git_repo(&gait_dir, &home);
+        git_repo(&repo, &home);
         fs::write(
             repo.join(".gaitref"),
             format!("gaitdir: {}\n", gait_dir.display()),
@@ -176,10 +189,16 @@ impl Run {
             .env("GAIT_HOME", &gait_home)
             .env("HTTPS_PROXY", format!("http://127.0.0.1:{}", proxy.port))
             .env("https_proxy", format!("http://127.0.0.1:{}", proxy.port))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .env_remove("GAIT_DIR")
             .env_remove("GAIT_IDENTITY_DIR")
             .env_remove("GAIT_BRAIN_EXE")

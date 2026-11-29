@@ -749,7 +749,11 @@ impl AuthMethod for ChatGptSignIn {
         if tokens.expires_at_unix_s.saturating_sub(now) >= REFRESH_THRESHOLD_S {
             return Ok(ResolvedCredential::Subscription(stored));
         }
-        let _refresh = self.refreshes.begin().await;
+        let Some(_refresh) = self.refreshes.try_begin() else {
+            // The process is exiting: free the store lock, send nothing, report nothing.
+            drop(guard);
+            return std::future::pending().await;
+        };
         let response = self
             .http
             .post(&self.endpoints.token)
@@ -1491,17 +1495,59 @@ mod tests {
         save(&store, live_credential("oaiapp_x", "subject")).await;
         gate.close();
 
-        let result = tokio::time::timeout(
-            Duration::from_millis(500),
-            auth.ensure_fresh(SIGNIN_PROVIDER_ID, &AuthContext { store: &store }),
-        )
-        .await;
-        assert!(result.is_err());
+        let context = AuthContext { store: &store };
+        let refresh = auth.ensure_fresh(SIGNIN_PROVIDER_ID, &context);
+        tokio::pin!(refresh);
+        let check_store = async {
+            tokio::time::timeout(Duration::from_secs(1), store.lock())
+                .await
+                .expect("store lock should be released")
+                .unwrap();
+        };
+        tokio::select! {
+            _ = &mut refresh => panic!("ensure_fresh must stay pending"),
+            _ = check_store => {}
+        }
         assert!(server.requests().is_empty());
         assert_eq!(
             persisted_secret(&store).await.tokens.unwrap().refresh_token,
             "old-refresh"
         );
+    }
+
+    #[tokio::test]
+    async fn the_permit_is_held_until_the_whole_refresh_is_over() {
+        let server = StubServer::new().await;
+        server.respond("/token", 200, r#"{"refresh_token":"issued-refresh"}"#);
+        server.respond_after("/revoke", Duration::from_millis(600), 200, "");
+        let gate = Arc::new(RefreshGate::default());
+        let auth = ChatGptSignIn::for_tests(test_endpoints(&server), clock(100))
+            .with_refresh_gate(gate.clone());
+        let store = MemoryStore::new();
+        save(&store, live_credential("oaiapp_x", "subject")).await;
+        let context = AuthContext { store: &store };
+        let refresh = auth.ensure_fresh(SIGNIN_PROVIDER_ID, &context);
+        let check = async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if server
+                        .requests()
+                        .iter()
+                        .any(|request| request.path == "/revoke")
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("revoke request should be sent");
+            assert!(gate.close());
+        };
+        let (result, _) = tokio::join!(refresh, check);
+        assert!(result.is_err());
+        assert!(!gate.close());
+        assert!(persisted_secret(&store).await.tokens.is_none());
     }
 
     #[tokio::test]

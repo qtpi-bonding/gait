@@ -772,18 +772,6 @@ mod tests {
         }
     }
 
-    async fn stored_refresh_token(path: &std::path::Path) -> String {
-        use gait_auth::store::CredentialStore;
-
-        let store = gait_state::auth_store::FileCredentialStore::new(path.to_path_buf());
-        let guard = store.lock().await.unwrap();
-        let credential = guard.read("openai-signin").unwrap().unwrap();
-        credential.secret["tokens"]["refresh_token"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
     #[tokio::test]
     async fn grace_waits_until_the_refreshed_token_is_saved() {
         use gait_auth::{AuthContext, AuthMethod};
@@ -792,7 +780,7 @@ mod tests {
         let server = gait_auth::testing::StubServer::new().await;
         server.respond_after(
             "/token",
-            Duration::from_millis(500),
+            Duration::from_millis(2500),
             200,
             r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
         );
@@ -849,7 +837,10 @@ mod tests {
             send_grace
         );
         assert!(result.is_none());
-        assert_eq!(stored_refresh_token(&refresh_path).await, "new-refresh");
+        let auth_json = std::fs::read_to_string(&refresh_path).unwrap();
+        assert!(auth_json.contains("new-refresh"));
+        assert!(!auth_json.contains("old-refresh"));
+        assert!(!gate.close());
         assert!(recorded.load(Ordering::Acquire));
         assert!(abandoned.load(Ordering::Acquire));
     }
@@ -860,7 +851,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
 
         let server = gait_auth::testing::StubServer::new().await;
-        server.respond_after("/token", Duration::from_millis(300), 503, "temporary");
+        server.respond_after("/token", Duration::from_millis(2500), 503, "temporary");
         let gate = Arc::new(gait_auth::refresh_gate::RefreshGate::default());
         let auth =
             gait_auth::signin::ChatGptSignIn::for_tests(test_endpoints(&server), Arc::new(|| 100))
@@ -912,11 +903,10 @@ mod tests {
         );
         let elapsed = started.elapsed();
         assert!(result.is_none());
-        assert!(elapsed >= Duration::from_millis(250));
-        assert_eq!(
-            stored_refresh_token(&temp_dir.path().join("auth.json")).await,
-            "old-refresh"
-        );
+        assert!(elapsed >= Duration::from_millis(2400));
+        assert!(!gate.close());
+        let auth_json = std::fs::read_to_string(temp_dir.path().join("auth.json")).unwrap();
+        assert!(auth_json.contains("old-refresh"));
     }
 
     #[test]

@@ -100,12 +100,17 @@ impl Run {
         fs::create_dir_all(&code).unwrap();
         fs::set_permissions(&gait_home, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&gd, fs::Permissions::from_mode(0o700)).unwrap();
-        Command::new("git")
+        let init_status = Command::new("git")
             .args(["init", "-q"])
             .current_dir(&code)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("XDG_CONFIG_HOME")
             .status()
             .unwrap();
-        Command::new("git")
+        assert!(init_status.success(), "git init failed: {init_status}");
+        let commit_status = Command::new("git")
             .args([
                 "-c",
                 "user.name=t",
@@ -117,8 +122,16 @@ impl Run {
                 "init",
             ])
             .current_dir(&code)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("XDG_CONFIG_HOME")
             .status()
             .unwrap();
+        assert!(
+            commit_status.success(),
+            "git commit failed: {commit_status}"
+        );
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -156,10 +169,16 @@ impl Run {
                 .env("GAIT_HOME", &gait_home)
                 .env("HTTPS_PROXY", format!("http://127.0.0.1:{}", proxy.port))
                 .env("https_proxy", format!("http://127.0.0.1:{}", proxy.port))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env_remove("NO_PROXY")
                 .env_remove("no_proxy")
                 .env_remove("ALL_PROXY")
                 .env_remove("all_proxy")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_STATE_HOME")
+                .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
                 .env_remove("GAIT_DIR")
                 .env_remove("GAIT_IDENTITY_DIR")
                 .env_remove("GAIT_BRAIN_EXE")

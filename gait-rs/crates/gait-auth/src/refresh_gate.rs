@@ -1,4 +1,3 @@
-use std::future::pending;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,15 +33,14 @@ impl RefreshGate {
         PROCESS.get_or_init(|| Arc::new(Self::default())).clone()
     }
 
-    pub(crate) async fn begin(self: &Arc<Self>) -> RefreshPermit {
-        {
-            let mut state = self.state.lock().expect("refresh gate poisoned");
-            if !state.closed {
-                state.in_flight += 1;
-                return RefreshPermit(self.clone());
-            }
+    /// Starts a refresh unless the process is exiting.
+    pub(crate) fn try_begin(self: &Arc<Self>) -> Option<RefreshPermit> {
+        let mut state = self.state.lock().expect("refresh gate poisoned");
+        if state.closed {
+            return None;
         }
-        pending().await
+        state.in_flight += 1;
+        Some(RefreshPermit(self.clone()))
     }
 
     /// Closes the gate and reports whether a refresh was active.
@@ -108,7 +106,7 @@ mod tests {
     #[tokio::test]
     async fn a_permit_is_in_flight_until_dropped() {
         let gate = Arc::new(RefreshGate::default());
-        let permit = gate.begin().await;
+        let permit = gate.try_begin().unwrap();
         assert!(gate.close());
         drop(permit);
         gate.wait_drained();
@@ -119,15 +117,13 @@ mod tests {
     async fn no_permit_is_given_after_close() {
         let gate = Arc::new(RefreshGate::default());
         gate.close();
-        assert!(tokio::time::timeout(Duration::from_millis(1), gate.begin())
-            .await
-            .is_err());
+        assert!(gate.try_begin().is_none());
     }
 
     #[tokio::test(start_paused = true)]
     async fn drained_gives_up_after_the_exit_wait() {
         let gate = Arc::new(RefreshGate::default());
-        let _permit = gate.begin().await;
+        let _permit = gate.try_begin().unwrap();
         let started = tokio::time::Instant::now();
         gate.drained().await;
         let elapsed = started.elapsed();
@@ -138,7 +134,7 @@ mod tests {
     #[tokio::test]
     async fn wait_drained_returns_once_released() {
         let gate = Arc::new(RefreshGate::default());
-        let permit = gate.begin().await;
+        let permit = gate.try_begin().unwrap();
         let started = Instant::now();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
