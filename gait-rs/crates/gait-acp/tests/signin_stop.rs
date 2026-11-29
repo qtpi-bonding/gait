@@ -264,6 +264,7 @@ fn git_repo(path: &Path, home: &Path) {
 
 struct Run {
     _tmp: tempfile::TempDir,
+    tool_tmp: PathBuf,
     fixture: Fixture,
     gait_dir: PathBuf,
     repo: PathBuf,
@@ -283,6 +284,7 @@ impl Run {
     fn start_with_b(frames: Option<Vec<u8>>, frames_on_term: Option<Vec<u8>>) -> Self {
         let use_mock_brain = frames.is_some() || frames_on_term.is_some();
         let tmp = tempfile::TempDir::new().unwrap();
+        let tool_tmp = tmp.path().join("tmpdir");
         let fixture = Fixture::new();
         let home = tmp.path().join("home");
         let gait_home = tmp.path().join("gait-home");
@@ -293,6 +295,7 @@ impl Run {
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&gait_home).unwrap();
         fs::create_dir_all(&gait_dir).unwrap();
+        fs::create_dir_all(&tool_tmp).unwrap();
         fs::set_permissions(&gait_home, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&gait_dir, fs::Permissions::from_mode(0o700)).unwrap();
         git_repo(&gait_dir, &home);
@@ -368,6 +371,7 @@ impl Run {
         command
             .env("HOME", &home)
             .env("GAIT_HOME", &gait_home)
+            .env("TMPDIR", &tool_tmp)
             .env("HTTPS_PROXY", format!("http://127.0.0.1:{}", proxy.port))
             .env("https_proxy", format!("http://127.0.0.1:{}", proxy.port))
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -402,6 +406,7 @@ impl Run {
             .unwrap();
         Self {
             _tmp: tmp,
+            tool_tmp,
             fixture,
             gait_dir,
             repo,
@@ -780,15 +785,37 @@ fn start_a_sign_in_refresh(run: &mut Run, client: &mut ClientIo) -> String {
     session_id
 }
 
-fn wait_for_message(client: &ClientIo, method: &str, stderr: &Path) {
+fn wait_for_message_value(client: &ClientIo, method: &str, stderr: &Path) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let line = next_stdout_line(&client.lines, deadline, method, stderr);
         let value: Value = serde_json::from_str(&line).unwrap();
         if value.get("method").and_then(Value::as_str) == Some(method) {
-            return;
+            return value;
         }
     }
+}
+
+fn wait_for_message(client: &ClientIo, method: &str, stderr: &Path) {
+    let _ = wait_for_message_value(client, method, stderr);
+}
+
+fn finish_held_exit(run: &mut Run, client: ClientIo, session_a: &str, session_b: &str) {
+    unsafe {
+        libc::kill(run.child.id() as i32, libc::SIGTERM);
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "gait-acp exited while the refresh request was in flight; stderr: {}",
+        fs::read_to_string(&run.stderr).unwrap_or_default()
+    );
+    assert!(!run.gait_b.join("mock_feedback").exists());
+    run.proxy.release.send(()).unwrap();
+    let ClientIo { stdin, lines } = client;
+    drop(stdin);
+    run.finish_refresh(session_a);
+    assert_held_exit_did_no_file_work(run, &lines, session_b);
 }
 
 fn assert_b_has_no_cancel(gait_b: &Path, session_b: &str) {
@@ -889,20 +916,27 @@ fn a_held_exit_sends_no_file_request_for_a_later_tool() {
     unsafe {
         libc::kill(run.child.id() as i32, libc::SIGTERM);
     }
-    thread::sleep(Duration::from_millis(500));
-    fs::write(run.gait_b.join("mock_go"), "").unwrap();
     thread::sleep(Duration::from_secs(2));
-    assert!(
-        run.child.try_wait().unwrap().is_none(),
-        "gait-acp exited while the refresh request was in flight; stderr: {}",
-        fs::read_to_string(&run.stderr).unwrap_or_default()
-    );
-    assert!(!run.gait_b.join("mock_feedback").exists());
-    run.proxy.release.send(()).unwrap();
-    let ClientIo { stdin, lines } = client;
-    drop(stdin);
-    run.finish_refresh(&session_a);
-    assert_held_exit_did_no_file_work(&run, &lines, &session_b);
+    fs::write(run.gait_b.join("mock_go"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !run.gait_b.join("mock_feedback").exists()
+        && !fs::read_dir(&run.tool_tmp).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("gait-hand-")
+        })
+    {
+        assert!(
+            Instant::now() < deadline,
+            "tool did not reach file path; stderr: {}",
+            fs::read_to_string(&run.stderr).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    thread::sleep(Duration::from_secs(2));
+    finish_held_exit(&mut run, client, &session_a, &session_b);
 }
 
 #[test]
@@ -917,21 +951,30 @@ fn a_held_exit_reports_no_failure_for_a_read_in_flight() {
     wait_for_message(&client, "fs/read_text_file", &run.stderr);
     wait_for_mock_pid(&mut run);
     let session_a = start_a_sign_in_refresh(&mut run, &mut client);
-    unsafe {
-        libc::kill(run.child.id() as i32, libc::SIGTERM);
-    }
-    thread::sleep(Duration::from_secs(2));
-    assert!(
-        run.child.try_wait().unwrap().is_none(),
-        "gait-acp exited while the refresh request was in flight; stderr: {}",
-        fs::read_to_string(&run.stderr).unwrap_or_default()
-    );
-    assert!(!run.gait_b.join("mock_feedback").exists());
-    run.proxy.release.send(()).unwrap();
-    let ClientIo { stdin, lines } = client;
-    drop(stdin);
-    run.finish_refresh(&session_a);
-    assert_held_exit_did_no_file_work(&run, &lines, &session_b);
+    finish_held_exit(&mut run, client, &session_a, &session_b);
+}
+
+#[test]
+#[serial]
+fn a_held_exit_reports_no_failure_for_a_write_in_flight() {
+    let mut run = Run::start_with_b(Some(Vec::new()), None);
+    install_tool_fixture(&run);
+    fs::write(run.gait_b.join("mock_go"), "").unwrap();
+    let mut client = start_client_with_fs(&mut run);
+    let session_b = new_session(&run, &mut client, 10, &run.repo_b);
+    prompt(&run, &mut client, 11, &session_b, "m2", 1);
+    let read = wait_for_message_value(&client, "fs/read_text_file", &run.stderr);
+    writeln!(
+        client.stdin,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","id":read["id"],"error":{"code":-32002,"message":"missing"}})
+    )
+    .unwrap();
+    client.stdin.flush().unwrap();
+    wait_for_message(&client, "fs/write_text_file", &run.stderr);
+    wait_for_mock_pid(&mut run);
+    let session_a = start_a_sign_in_refresh(&mut run, &mut client);
+    finish_held_exit(&mut run, client, &session_a, &session_b);
 }
 
 #[test]

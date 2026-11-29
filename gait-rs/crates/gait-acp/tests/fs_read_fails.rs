@@ -62,6 +62,9 @@ fn git_repo(path: &Path, home: &Path) {
             .env("HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .status()
             .unwrap();
         assert!(status.success(), "git command failed: {args:?}");
@@ -158,6 +161,9 @@ impl Run {
             "GAIT_DIR",
             "GAIT_IDENTITY_DIR",
             "GAIT_PROCESS_EXE",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
@@ -182,6 +188,9 @@ impl Run {
             .env("GAIT_BRAIN_EXE", env!("CARGO_BIN_EXE_mock_brain_acp"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()))
@@ -359,6 +368,25 @@ fn a_file_the_client_reports_as_not_found_is_created() {
     assert_eq!(writes[0]["params"]["content"], "made\n");
     assert!(!out.feedback.contains("fs delegate"));
     assert!(!out.repo.join("new.txt").exists());
+    assert_eq!(
+        fs::read_to_string(out.repo.join("a.txt")).unwrap(),
+        "local\n"
+    );
+}
+
+#[test]
+fn the_clients_not_found_wins_over_a_local_file() {
+    let out =
+        Run::new("write", json!({"file_path":"a.txt","content":"made\n"})).run(Read::Error(-32002));
+    assert_eq!(read_count(&out), 1);
+    let writes: Vec<_> = out
+        .requests
+        .iter()
+        .filter(|r| r["method"] == "fs/write_text_file")
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["params"]["content"], "made\n");
+    assert!(!out.feedback.contains("fs delegate"));
     assert_eq!(
         fs::read_to_string(out.repo.join("a.txt")).unwrap(),
         "local\n"
