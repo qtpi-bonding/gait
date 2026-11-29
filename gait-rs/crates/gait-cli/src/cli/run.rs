@@ -2,10 +2,39 @@
 //!
 //! The `gait run` turn consumer.
 use clap::Parser;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
 
 use crate::cli::error::CliError;
 use gait_core::embed::{CliSink, TurnSink, TurnSource, TurnStart};
+
+const RECORD_WAIT: Duration = Duration::from_secs(1);
+
+struct UntilAbandoned<W> {
+    inner: W,
+    abandoned: Arc<AtomicBool>,
+}
+
+impl<W: Write> Write for UntilAbandoned<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Ok(buf.len());
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.abandoned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.inner.flush()
+    }
+}
 
 fn apply_cli_overrides(
     loaded: gait_core::config::GaitConfig,
@@ -144,11 +173,30 @@ impl TurnSource for CliSource {
 async fn turn_or_grace<T>(
     turn: impl std::future::Future<Output = T>,
     grace: tokio::sync::oneshot::Receiver<()>,
+    refreshes: &gait_auth::refresh_gate::RefreshGate,
+    abandoned: &AtomicBool,
 ) -> Option<T> {
     tokio::pin!(turn);
     tokio::select! {
         out = &mut turn => Some(out),
-        Ok(()) = grace => None,
+        Ok(()) = grace => {
+            if !refreshes.close() {
+                return None;
+            }
+            abandoned.store(true, Ordering::Release);
+            tokio::select! {
+                biased;
+                out = &mut turn => {
+                    refreshes.drained().await;
+                    drop(out);
+                    None
+                }
+                _ = refreshes.drained() => {
+                    let _ = tokio::time::timeout(RECORD_WAIT, &mut turn).await;
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -183,7 +231,18 @@ pub async fn cmd_run(
     }
 
     let args = RunArgs::parse_from(argv);
-    let mut sink = CliSink::stdio(false);
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let mut sink = CliSink::new(
+        UntilAbandoned {
+            inner: std::io::stdout(),
+            abandoned: abandoned.clone(),
+        },
+        UntilAbandoned {
+            inner: std::io::stderr(),
+            abandoned: abandoned.clone(),
+        },
+        false,
+    );
 
     // Always the first stdout line, for new and continued sessions alike, so
     // callers can rely on a fixed two-line shape.
@@ -436,8 +495,9 @@ pub async fn cmd_run(
     };
 
     // Grace window expired (or a second signal): the turn is abandoned and the
-    // run counts as a clean signal exit, as it always has.
-    let Some(outcome) = turn_or_grace(turn, grace_rx).await else {
+    // exit waits for a refresh in flight before it returns.
+    let refreshes = gait_auth::refresh_gate::RefreshGate::process();
+    let Some(outcome) = turn_or_grace(turn, grace_rx, &refreshes, &abandoned).await else {
         return Ok(0);
     };
     let outcome = outcome.map_err(|e| CliError::failed_with("[gait] run error", e))?;
@@ -626,7 +686,12 @@ mod tests {
     #[tokio::test]
     async fn turn_or_grace_returns_the_turn_when_it_finishes_first() {
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
-        assert_eq!(turn_or_grace(async { 7 }, rx).await, Some(7));
+        let refreshes = gait_auth::refresh_gate::RefreshGate::default();
+        let abandoned = AtomicBool::new(false);
+        assert_eq!(
+            turn_or_grace(async { 7 }, rx, &refreshes, &abandoned).await,
+            Some(7)
+        );
     }
 
     #[tokio::test]
@@ -634,7 +699,30 @@ mod tests {
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tx.send(()).unwrap();
         let never_finishes = std::future::pending::<u8>();
-        assert_eq!(turn_or_grace(never_finishes, rx).await, None);
+        let refreshes = gait_auth::refresh_gate::RefreshGate::default();
+        let abandoned = AtomicBool::new(false);
+        assert_eq!(
+            turn_or_grace(never_finishes, rx, &refreshes, &abandoned).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn grace_without_a_refresh_does_not_poll_the_turn_again() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_for_turn = polls.clone();
+        let turn = std::future::poll_fn(move |_| {
+            polls_for_turn.fetch_add(1, Ordering::Relaxed);
+            std::task::Poll::<()>::Pending
+        });
+        let refreshes = gait_auth::refresh_gate::RefreshGate::default();
+        let abandoned = AtomicBool::new(false);
+
+        assert_eq!(turn_or_grace(turn, rx, &refreshes, &abandoned).await, None);
+        assert!(!abandoned.load(Ordering::Acquire));
+        assert!(polls.load(Ordering::Relaxed) <= 1);
     }
 
     #[tokio::test]
@@ -645,7 +733,203 @@ mod tests {
             tokio::task::yield_now().await;
             3
         };
-        assert_eq!(turn_or_grace(turn, rx).await, Some(3));
+        let refreshes = gait_auth::refresh_gate::RefreshGate::default();
+        let abandoned = AtomicBool::new(false);
+        assert_eq!(
+            turn_or_grace(turn, rx, &refreshes, &abandoned).await,
+            Some(3)
+        );
+    }
+
+    fn refresh_test_credential() -> gait_auth::SubscriptionCredential {
+        gait_auth::SubscriptionCredential {
+            provider_id: "openai-signin".into(),
+            method_id: "chatgpt-signin".into(),
+            version: 1,
+            expires_at_unix_s: Some(2000),
+            account_label: Some("test@example.com".into()),
+            secret: serde_json::json!({
+                "client_id": "oaiapp_test",
+                "host_id": "urn:uuid:test",
+                "subject": "subject",
+                "tokens": {
+                    "access_token": "old-access",
+                    "refresh_token": "old-refresh",
+                    "id_token": "old-id",
+                    "scopes": ["chatgpt.tokens.use.direct"],
+                    "expires_at_unix_s": 2000,
+                    "earliest_refresh_at_unix_s": null
+                }
+            }),
+        }
+    }
+
+    fn test_endpoints(server: &gait_auth::testing::StubServer) -> gait_auth::signin::Endpoints {
+        gait_auth::signin::Endpoints {
+            authorize: format!("{}/authorize", server.base_url()),
+            token: format!("{}/token", server.base_url()),
+            revoke: format!("{}/revoke", server.base_url()),
+        }
+    }
+
+    async fn stored_refresh_token(path: &std::path::Path) -> String {
+        use gait_auth::store::CredentialStore;
+
+        let store = gait_state::auth_store::FileCredentialStore::new(path.to_path_buf());
+        let guard = store.lock().await.unwrap();
+        let credential = guard.read("openai-signin").unwrap().unwrap();
+        credential.secret["tokens"]["refresh_token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn grace_waits_until_the_refreshed_token_is_saved() {
+        use gait_auth::{AuthContext, AuthMethod};
+        use std::sync::atomic::AtomicBool;
+
+        let server = gait_auth::testing::StubServer::new().await;
+        server.respond_after(
+            "/token",
+            Duration::from_millis(500),
+            200,
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        );
+        let gate = Arc::new(gait_auth::refresh_gate::RefreshGate::default());
+        let auth =
+            gait_auth::signin::ChatGptSignIn::for_tests(test_endpoints(&server), Arc::new(|| 100))
+                .with_refresh_gate(gate.clone());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            temp_dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let auth_path = temp_dir.path().join("auth.json");
+        gait_state::auth::write_subscription_credential_to(
+            &auth_path,
+            "openai-signin",
+            &refresh_test_credential(),
+        )
+        .unwrap();
+        let recorded = Arc::new(AtomicBool::new(false));
+        let turn_recorded = recorded.clone();
+        let turn = async move {
+            let store = gait_state::auth_store::FileCredentialStore::new(auth_path.clone());
+            let result = tokio::spawn(async move {
+                auth.ensure_fresh("openai-signin", &AuthContext { store: &store })
+                    .await
+            })
+            .await
+            .unwrap();
+            assert!(result.is_ok());
+            turn_recorded.store(true, Ordering::Release);
+        };
+        let (grace_tx, grace_rx) = tokio::sync::oneshot::channel();
+        let refresh_path = temp_dir.path().join("auth.json");
+        let refresh_gate = gate.clone();
+        let abandoned = AtomicBool::new(false);
+        let send_grace = async move {
+            loop {
+                if server
+                    .requests()
+                    .iter()
+                    .any(|request| request.path == "/token")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            grace_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            turn_or_grace(turn, grace_rx, &refresh_gate, &abandoned),
+            send_grace
+        );
+        assert!(result.is_none());
+        assert_eq!(stored_refresh_token(&refresh_path).await, "new-refresh");
+        assert!(recorded.load(Ordering::Acquire));
+        assert!(abandoned.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn grace_waits_for_a_refresh_that_fails() {
+        use gait_auth::{AuthContext, AuthMethod};
+        use std::sync::atomic::AtomicBool;
+
+        let server = gait_auth::testing::StubServer::new().await;
+        server.respond_after("/token", Duration::from_millis(300), 503, "temporary");
+        let gate = Arc::new(gait_auth::refresh_gate::RefreshGate::default());
+        let auth =
+            gait_auth::signin::ChatGptSignIn::for_tests(test_endpoints(&server), Arc::new(|| 100))
+                .with_refresh_gate(gate.clone());
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            temp_dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let auth_path = temp_dir.path().join("auth.json");
+        gait_state::auth::write_subscription_credential_to(
+            &auth_path,
+            "openai-signin",
+            &refresh_test_credential(),
+        )
+        .unwrap();
+        let turn = async move {
+            let store = gait_state::auth_store::FileCredentialStore::new(auth_path);
+            let result = tokio::spawn(async move {
+                auth.ensure_fresh("openai-signin", &AuthContext { store: &store })
+                    .await
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err());
+        };
+        let (grace_tx, grace_rx) = tokio::sync::oneshot::channel();
+        let refresh_gate = gate.clone();
+        let abandoned = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let send_grace = async move {
+            loop {
+                if server
+                    .requests()
+                    .iter()
+                    .any(|request| request.path == "/token")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            grace_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            turn_or_grace(turn, grace_rx, &refresh_gate, &abandoned),
+            send_grace
+        );
+        let elapsed = started.elapsed();
+        assert!(result.is_none());
+        assert!(elapsed >= Duration::from_millis(250));
+        assert_eq!(
+            stored_refresh_token(&temp_dir.path().join("auth.json")).await,
+            "old-refresh"
+        );
+    }
+
+    #[test]
+    fn output_after_the_turn_is_abandoned_is_discarded() {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let mut output = UntilAbandoned {
+            inner: Vec::new(),
+            abandoned: abandoned.clone(),
+        };
+        output.write_all(b"before").unwrap();
+        abandoned.store(true, Ordering::Release);
+        output.write_all(b"after").unwrap();
+        assert_eq!(output.inner, b"before");
     }
 
     #[tokio::test]

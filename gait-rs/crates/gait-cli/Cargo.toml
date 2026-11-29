@@ -70,3 +70,4 @@ path = "tests/exec_no_gait_dir.rs"
 serial_test = "3"
 tempfile    = "3"
 gait-state    = { path = "../gait-state" }
+gait-auth     = { path = "../gait-auth", features = ["testing"] }
