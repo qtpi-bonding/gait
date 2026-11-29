@@ -201,7 +201,9 @@ pub fn run() {
         return;
     }
 
-    // mock_tool_after_stop: after the test writes mock_go, request one tool and record the answer.
+    // mock_tool_after_stop: after the test writes mock_go, request one tool and
+    // record the answer. mock_tool.bin can provide the impulse, and
+    // mock_frames_after_tool.bin can provide frames to write after the answer.
     if dir.join("mock_tool_after_stop").exists() {
         tool_after_stop(&dir, &mut stdin, &mut stdout);
     }
@@ -216,7 +218,9 @@ pub fn run() {
 }
 
 /// Waits for `mock_go`, then requests one tool after the stop and publishes the
-/// Feedback text the spine answered with to `mock_feedback`.
+/// Feedback text the spine answered with to `mock_feedback`. An optional
+/// `mock_tool.bin` supplies the impulse, and an optional
+/// `mock_frames_after_tool.bin` is written after the feedback is published.
 fn tool_after_stop(dir: &std::path::Path, stdin: &mut impl Read, stdout: &mut impl Write) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !dir.join("mock_go").exists() {
@@ -225,31 +229,44 @@ fn tool_after_stop(dir: &std::path::Path, stdin: &mut impl Read, stdout: &mut im
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let corr_id = 1;
-    let impulse = Signal {
-        corr_id,
-        body: Some(signal::Body::Impulse(Impulse {
-            tool: "shell".into(),
-            args: Some(pbjson_types::Struct {
-                fields: [(
-                    "command".to_string(),
-                    pbjson_types::Value {
-                        kind: Some(pbjson_types::value::Kind::StringValue("true".into())),
-                    },
-                )]
-                .into_iter()
-                .collect(),
-            }),
-            ..Default::default()
-        })),
+    let tool_path = dir.join("mock_tool.bin");
+    let (encoded, corr_id) = if tool_path.exists() {
+        let bytes = std::fs::read(&tool_path)
+            .unwrap_or_else(|error| panic!("mock_brain: could not read mock_tool.bin: {error}"));
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let impulse = read_one_frame(&mut cursor)
+            .unwrap_or_else(|| panic!("mock_brain: could not decode mock_tool.bin"));
+        if cursor.position() as usize != bytes.len()
+            || !matches!(impulse.body, Some(signal::Body::Impulse(_)))
+        {
+            panic!("mock_brain: mock_tool.bin does not contain an Impulse");
+        }
+        (bytes, impulse.corr_id)
+    } else {
+        let corr_id = 1;
+        let impulse = Signal {
+            corr_id,
+            body: Some(signal::Body::Impulse(Impulse {
+                tool: "shell".into(),
+                args: Some(pbjson_types::Struct {
+                    fields: [(
+                        "command".to_string(),
+                        pbjson_types::Value {
+                            kind: Some(pbjson_types::value::Kind::StringValue("true".into())),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                }),
+                ..Default::default()
+            })),
+        };
+        let encoded = impulse.encode_to_vec();
+        let mut framed = vec![1u8];
+        framed.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&encoded);
+        (framed, corr_id)
     };
-    let encoded = impulse.encode_to_vec();
-    stdout
-        .write_all(&[1u8])
-        .expect("mock_brain: could not write the impulse");
-    stdout
-        .write_all(&(encoded.len() as u32).to_be_bytes())
-        .expect("mock_brain: could not write the impulse");
     stdout
         .write_all(&encoded)
         .expect("mock_brain: could not write the impulse");
@@ -269,6 +286,14 @@ fn tool_after_stop(dir: &std::path::Path, stdin: &mut impl Read, stdout: &mut im
             std::fs::write(&tmp, text).expect("mock_brain: could not write feedback");
             std::fs::rename(tmp, dir.join("mock_feedback"))
                 .expect("mock_brain: could not publish feedback");
+            if let Ok(bytes) = std::fs::read(dir.join("mock_frames_after_tool.bin")) {
+                stdout
+                    .write_all(&bytes)
+                    .expect("mock_brain: could not write frames after tool");
+                stdout
+                    .flush()
+                    .expect("mock_brain: could not flush frames after tool");
+            }
             return;
         }
     }
