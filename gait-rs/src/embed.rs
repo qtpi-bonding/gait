@@ -398,9 +398,10 @@ pub async fn resolve_profile(
 mod cascade {
     use crate::turn::spine::SignalSlot;
 
-    /// Opaque, process-level teardown for the active sealed tree. Held by the
-    /// gait binary's top-level signal handler. The cascade group it wraps stays
-    /// private — callers invoke `kill()` and know nothing about the group type.
+    /// Opaque handle whose `kill` asks the active cascade group to stop: SIGTERM
+    /// to every enrolled process, then SIGKILL about 300 ms later. It blocks for
+    /// that escalation; detached processes survive, and it is a no-op when no
+    /// turn is running. The spine, not this handle, records the turn as cancelled.
     ///
     /// Construct with [`CascadeKillHandle::new`] once (process lifetime), hand a
     /// clone to the signal handler, and pass `Some(&handle)` to [`run_loop`].
@@ -413,11 +414,14 @@ mod cascade {
             Self(std::sync::Arc::new(std::sync::Mutex::new(None)))
         }
 
-        /// Kill all processes enrolled in the active cascade group, if any.
-        /// If no turn is running the slot is empty and this is a no-op.
+        /// Ask the active cascade group to stop: SIGTERM to every enrolled
+        /// process, then SIGKILL about 300 ms later. Blocks through that
+        /// escalation so a caller that exits right after cannot lose SIGKILL;
+        /// detached processes survive. No-op when no turn is running.
         pub fn kill(&self) {
-            if let Some(group) = self.0.lock().unwrap().clone() {
-                let _ = group.kill_all();
+            let group = self.0.lock().unwrap().clone();
+            if let Some(group) = group {
+                let _ = group.stop();
             }
         }
     }
@@ -431,6 +435,64 @@ mod cascade {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(target_os = "linux")]
+        fn spawn_script(
+            group: &std::sync::Arc<dyn crate::process::Containment>,
+            script: &str,
+            ready: &std::path::Path,
+            mark: Option<&std::path::Path>,
+        ) -> std::io::Result<std::process::Child> {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(script)
+                .env("READY", ready)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(mark) = mark {
+                cmd.env("MARK", mark);
+            }
+            group.configure_enrolled(&mut cmd)?;
+            let child = cmd.spawn()?;
+            group.register_pid(child.id() as i32);
+            Ok(child)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn wait_ready(path: &std::path::Path) -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if path.exists() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            path.exists()
+        }
+
+        #[cfg(target_os = "linux")]
+        fn wait_child(
+            child: &mut std::process::Child,
+            timeout: std::time::Duration,
+        ) -> Option<std::process::ExitStatus> {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => return Some(status),
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Ok(None) | Err(_) => return None,
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        fn kill_and_wait(child: &mut std::process::Child) {
+            let _ = child.kill();
+            let _ = wait_child(child, std::time::Duration::from_secs(2));
+        }
 
         /// Enrolled child is killed; detached peer survives — through the opaque handle.
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -480,6 +542,160 @@ mod cascade {
                 peer_alive, 0,
                 "detached peer (pid {peer_pid}) should survive handle.kill()"
             );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn cascade_kill_sends_sigterm_first() {
+            let handle = CascadeKillHandle::new();
+            let group = crate::process::establish(None);
+            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            let mode = group.handle().unwrap_or_default();
+            eprintln!(
+                "cascade mode: {}",
+                if mode.starts_with("/sys/fs/cgroup") {
+                    "cgroup"
+                } else {
+                    "process-group"
+                }
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let mark = dir.path().join("mark");
+            let script = "trap 'echo got > \"$MARK\"; exit 0' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut child = spawn_script(&group, script, &ready, Some(&mark)).unwrap();
+            let ready_ok = wait_ready(&ready);
+            handle.kill();
+            let status = wait_child(&mut child, std::time::Duration::from_secs(2));
+            if status.is_none() {
+                kill_and_wait(&mut child);
+            }
+            assert!(ready_ok, "child did not report ready");
+            assert!(mark.exists(), "SIGTERM trap did not run");
+            assert!(status.unwrap().success(), "child was not exited by SIGTERM");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn cascade_kill_sigkills_what_ignores_sigterm() {
+            use std::os::unix::process::ExitStatusExt;
+
+            let handle = CascadeKillHandle::new();
+            let group = crate::process::establish(None);
+            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            let mode = group.handle().unwrap_or_default();
+            eprintln!(
+                "cascade mode: {}",
+                if mode.starts_with("/sys/fs/cgroup") {
+                    "cgroup"
+                } else {
+                    "process-group"
+                }
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let script = "trap '' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut child = spawn_script(&group, script, &ready, None).unwrap();
+            let ready_ok = wait_ready(&ready);
+            let before_kill = std::time::Instant::now();
+            handle.kill();
+            let status = wait_child(&mut child, std::time::Duration::from_secs(2));
+            let elapsed = before_kill.elapsed();
+            if status.is_none() {
+                kill_and_wait(&mut child);
+            }
+            assert!(ready_ok, "child did not report ready");
+            let status = status.expect("SIGKILL did not arrive within 2 seconds");
+            assert!(elapsed <= std::time::Duration::from_secs(2));
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn cascade_kill_leaves_the_group_in_the_slot_for_a_second_kill() {
+            let handle = CascadeKillHandle::new();
+            let group = crate::process::establish(None);
+            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            let mode = group.handle().unwrap_or_default();
+            eprintln!(
+                "cascade mode: {}",
+                if mode.starts_with("/sys/fs/cgroup") {
+                    "cgroup"
+                } else {
+                    "process-group"
+                }
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let script = "trap '' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut child = spawn_script(&group, script, &ready, None).unwrap();
+            let ready_ok = wait_ready(&ready);
+            handle.kill();
+            assert!(handle.0.lock().unwrap().is_some());
+            let before_second_kill = std::time::Instant::now();
+            handle.kill();
+            assert!(before_second_kill.elapsed() >= std::time::Duration::from_millis(250));
+            let status = wait_child(&mut child, std::time::Duration::from_secs(2));
+            if status.is_none() {
+                kill_and_wait(&mut child);
+            }
+            assert!(ready_ok, "child did not report ready");
+            assert!(status.is_some(), "child survived both kills");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn cascade_kill_spares_a_live_detached_peer() {
+            let handle = CascadeKillHandle::new();
+            let group = crate::process::establish(None);
+            *handle.0.lock().unwrap() = Some(std::sync::Arc::clone(&group));
+            let mode = group.handle().unwrap_or_default();
+            eprintln!(
+                "cascade mode: {}",
+                if mode.starts_with("/sys/fs/cgroup") {
+                    "cgroup"
+                } else {
+                    "process-group"
+                }
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let enrolled_ready = dir.path().join("enrolled-ready");
+            let peer_ready = dir.path().join("peer-ready");
+            let enrolled_script = "trap '' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut enrolled =
+                spawn_script(&group, enrolled_script, &enrolled_ready, None).unwrap();
+
+            let peer_script =
+                "if [ -n \"$1\" ]; then echo $$ > \"$1/cgroup.procs\"; fi; : > \"$READY\"; exec sleep 60";
+            let mut peer_cmd = std::process::Command::new("sh");
+            peer_cmd
+                .arg("-c")
+                .arg(peer_script)
+                .env("READY", &peer_ready)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let (mut peer, _) = group.spawn_detached(peer_cmd).unwrap();
+
+            let enrolled_ready_ok = wait_ready(&enrolled_ready);
+            let peer_ready_ok = wait_ready(&peer_ready);
+            handle.kill();
+            let enrolled_status = wait_child(&mut enrolled, std::time::Duration::from_secs(2));
+            if enrolled_status.is_none() {
+                kill_and_wait(&mut enrolled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let peer_alive = peer.try_wait().unwrap().is_none();
+            kill_and_wait(&mut peer);
+
+            assert!(enrolled_ready_ok, "enrolled child did not report ready");
+            assert!(peer_ready_ok, "detached peer did not report ready");
+            assert!(enrolled_status.is_some(), "enrolled child survived kill");
+            assert!(peer_alive, "detached peer did not survive kill");
         }
     }
 }

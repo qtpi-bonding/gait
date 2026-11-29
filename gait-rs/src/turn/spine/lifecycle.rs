@@ -336,16 +336,24 @@ fn append_orphan_tool_result(
     turn: u32,
     call_id: String,
     pending: PendingCall,
+    cancelled: bool,
 ) -> anyhow::Result<()> {
     let step = pending.step.ok_or_else(|| {
         anyhow::anyhow!(
             "cannot repair orphan tool call {call_id}: originating ToolCall had no step scope"
         )
     })?;
-    let msg = format!(
-        "[LLM timed out before '{}' result was received]",
-        pending.tool_name
-    );
+    let msg = if cancelled {
+        format!(
+            "[turn cancelled before '{}' result was received]",
+            pending.tool_name
+        )
+    } else {
+        format!(
+            "[LLM timed out before '{}' result was received]",
+            pending.tool_name
+        )
+    };
     log.append_body(
         crate::proto::events::tool_result(call_id, msg, None, None),
         crate::proto::envelope::EventScope::Step { run, turn, step },
@@ -368,6 +376,10 @@ fn append_orphan_tool_result(
 ///
 /// Steps 1–4 must complete before 5–6 so the transcript is final before commit.
 /// Returns `brain_failed` (the value relay_brain_turn must return).
+/// A turn whose stop was requested (`Containment::stop`) and whose brain never
+/// finalized is recorded as cancelled, not failed; a watchdog kill stays a
+/// failure.
+///
 /// When the brain dies (crash / watchdog breach) without ever reaching
 /// `finalize`, `run_result` stays `None` and no result is emitted on stdout.
 /// Coalesce that missing result under `brain_failed` so the spine still
@@ -396,6 +408,15 @@ pub(crate) async fn teardown(
 ) -> anyhow::Result<crate::proto::gait::log::v1::RunResult> {
     sink.end_turn();
 
+    // A requested stop is a cancellation, not an unexplained brain failure.
+    // The brain may have been killed before it could emit its own finalization.
+    // An early brain death must remain a failure even if stopping arrives later.
+    let stopped =
+        finalized_turn.is_none() && !brain_failed && early_exit.is_none() && group.stop_requested();
+    let finalized_cancelled = finalized_turn.as_ref().is_some_and(|turn| {
+        turn.outcome == crate::proto::gait::sandbox::v1::FinalizedTurnOutcome::Cancelled as i32
+    });
+
     // Bound how long an in-flight tool call (or spawn_agent handler) can keep
     // running after the read loop has already decided the
     // turn is over. Must run before reap_brain: this is the spine's own
@@ -422,7 +443,7 @@ pub(crate) async fn teardown(
     });
     // A brain the spine already reported as failed (a stall, a brain-reported
     // error) has its own record; only an unexplained death gets this one.
-    if finalized_turn.is_none() && !brain_failed {
+    if finalized_turn.is_none() && !brain_failed && !stopped {
         super::error::record(
             super::error::SpineError::BrainDied(
                 early_exit.clone().unwrap_or_else(|| "not read".into()),
@@ -440,9 +461,14 @@ pub(crate) async fn teardown(
     // repairs so one bad append cannot abandon the remaining call IDs.
     let mut repair_errors = Vec::new();
     for (call_id, pending) in pending_calls.drain() {
-        if let Err(error) =
-            append_orphan_tool_result(log, started.run.index, started.turn_index, call_id, pending)
-        {
+        if let Err(error) = append_orphan_tool_result(
+            log,
+            started.run.index,
+            started.turn_index,
+            call_id,
+            pending,
+            stopped || finalized_cancelled,
+        ) {
             repair_errors.push(error);
         }
     }
@@ -450,7 +476,34 @@ pub(crate) async fn teardown(
         anyhow::bail!("orphan repair failed: {repair_errors:?}");
     }
 
+    if stopped {
+        let has_signal = log.events().iter().any(|event| {
+            event.run == Some(started.run.index)
+                && event.turn == Some(started.turn_index)
+                && matches!(
+                    crate::turn::event_kind(event),
+                    Some(crate::proto::gait::log::v1::payload::Kind::CancellationSignal(_))
+                )
+        });
+        if !has_signal {
+            log.append_body(
+                crate::proto::events::cancellation_signal(sink.cancel_cause().as_ref()),
+                crate::proto::envelope::EventScope::Turn {
+                    run: started.run.index,
+                    turn: started.turn_index,
+                },
+            )?;
+        }
+    }
+
     let draft = finalized_turn.unwrap_or_else(|| {
+        if stopped {
+            return crate::proto::gait::sandbox::v1::FinalizedTurn {
+                outcome: crate::proto::gait::sandbox::v1::FinalizedTurnOutcome::Cancelled as i32,
+                message: "turn was stopped before the brain finalized".into(),
+                ..Default::default()
+            };
+        }
         let message = match &early_exit {
             Some(brain_exit) => {
                 format!("brain exited without a finalized turn (brain_exit={brain_exit})")
@@ -1011,6 +1064,7 @@ mod tests {
                 tool_name: "read".into(),
                 step: Some(7),
             },
+            false,
         )
         .expect("append synthesized tool_result");
 

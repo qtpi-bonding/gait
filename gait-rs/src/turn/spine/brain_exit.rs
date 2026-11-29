@@ -90,17 +90,47 @@ pub(super) async fn name_early_exit(
     diag: &crate::turn::DiagnosticSink,
     brain_pid: u32,
 ) -> String {
+    name_exit(
+        child,
+        copy,
+        tail,
+        diag,
+        brain_pid,
+        crate::diagnostic::Phase::TurnBegin,
+        "brain_died_early",
+    )
+    .await
+}
+
+/// Describe a brain stopped by the containing turn, keeping the stop phase in
+/// the terminal diagnostic record.
+pub(super) async fn name_stopped_exit(
+    child: &mut tokio::process::Child,
+    copy: &mut Option<tokio::task::JoinHandle<()>>,
+    tail: &StderrTail,
+    diag: &crate::turn::DiagnosticSink,
+    brain_pid: u32,
+    phase: crate::diagnostic::Phase,
+) -> String {
+    name_exit(child, copy, tail, diag, brain_pid, phase, "brain_stopped").await
+}
+
+async fn name_exit(
+    child: &mut tokio::process::Child,
+    copy: &mut Option<tokio::task::JoinHandle<()>>,
+    tail: &StderrTail,
+    diag: &crate::turn::DiagnosticSink,
+    brain_pid: u32,
+    phase: crate::diagnostic::Phase,
+    label: &str,
+) -> String {
     let brain_exit = describe_exit(child).await;
     settle(copy).await;
     let detail = format!(
-        "brain_died_early brain_pid={brain_pid} brain_exit={brain_exit} stderr_tail={:?}",
+        "{label} brain_pid={brain_pid} brain_exit={brain_exit} stderr_tail={:?}",
         tail.text()
     );
-    let rec = crate::diagnostic::DiagRecord::terminal(
-        diag.session_id(),
-        crate::diagnostic::Phase::TurnBegin,
-        &detail,
-    );
+    let rec = crate::diagnostic::DiagRecord::terminal(diag.session_id(), phase, &detail);
     diag.keep(&rec.to_json_line());
     brain_exit
 }

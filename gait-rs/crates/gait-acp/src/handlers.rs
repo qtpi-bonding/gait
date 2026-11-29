@@ -467,7 +467,8 @@ pub fn build_agent_with_attestation(
                                 .build()
                                 .expect("current-thread runtime");
                             let local = tokio::task::LocalSet::new();
-                            let mut sink = AcpTurnSink::new(cx.clone(), session_id.clone());
+                            let mut sink = AcpTurnSink::new(cx.clone(), session_id.clone())
+                                .with_cause_slot(cause_slot.clone());
                             // Install the fs delegate iff the client advertised BOTH
                             // fs methods; otherwise None -> disk I/O under the sandbox
                             // (today's behavior). The spine still authorizes every

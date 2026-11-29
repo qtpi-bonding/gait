@@ -1,0 +1,414 @@
+use crate::common::*;
+use gait_core::embed::{run_loop, Session};
+use gait_core::embed::{CascadeKillHandle, Diag};
+use gait_core::port::input::ArgSource;
+use gait_core::proto::event_kind;
+use gait_core::proto::gait::log::v1::{payload, turn_result, Event};
+use gait_proto::envelope::{self, EventScope};
+use gait_proto::gait::sandbox::v1::{signal, Append, Diagnostic, Signal};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+fn append_tool_call(call_id: &str) -> Signal {
+    let body = gait_core::proto::events::tool_call(
+        call_id.into(),
+        "shell".into(),
+        &serde_json::json!({"command": "x"}),
+    );
+    let event = envelope::mint(
+        body,
+        None,
+        EventScope::Step {
+            run: 0,
+            turn: 0,
+            step: 0,
+        },
+    );
+    Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Append(Append { event: Some(event) })),
+    }
+}
+
+struct CauseSink {
+    inner: gait_core::embed::RecordingSink,
+    cause: gait_core::proto::events::CancelCause,
+}
+
+impl gait_core::embed::TurnSink for CauseSink {
+    fn item(&mut self, item: &gait_core::proto::gait::log::v1::StreamItem) {
+        self.inner.item(item);
+    }
+    fn result(&mut self, result: &gait_core::proto::gait::log::v1::RunResult) {
+        self.inner.result(result);
+    }
+    fn session_id(&mut self, id: &str) {
+        self.inner.session_id(id);
+    }
+    fn diagnostic(&mut self, level: Diag, message: &str) {
+        self.inner.diagnostic(level, message);
+    }
+    fn cancel_cause(&mut self) -> Option<gait_core::proto::events::CancelCause> {
+        Some(self.cause.clone())
+    }
+}
+
+fn cause_sink() -> CauseSink {
+    CauseSink {
+        inner: gait_core::embed::RecordingSink::default(),
+        cause: gait_core::proto::events::CancelCause {
+            kind: gait_core::proto::gait::log::v1::CancelActorKind::Orchestrator,
+            id: "svc".into(),
+            reason: Some("why".into()),
+        },
+    }
+}
+
+fn diagnostic_ping() -> Signal {
+    Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Diagnostic(Diagnostic {
+            record_json: r#"{"phase":"streaming"}"#.into(),
+            phase: "streaming".into(),
+            elapsed_ms: 100,
+        })),
+    }
+}
+
+fn wait_then_kill(
+    path: &Path,
+    needle: &str,
+    cascade: &CascadeKillHandle,
+) -> std::thread::JoinHandle<bool> {
+    let path = path.to_path_buf();
+    let needle = needle.to_owned();
+    let cascade = cascade.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&path).is_ok_and(|text| text.contains(&needle)) {
+                cascade.kill();
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    })
+}
+
+fn assert_cancelled(dir: &Path, sid: &str, sink: &gait_core::embed::RecordingSink) -> Vec<Event> {
+    let path = gait_core::session::live::log_path(dir, sid);
+    let log = std::fs::read_to_string(&path).unwrap();
+    assert!(!log.contains("LLM timed out"), "{log}");
+    let events = gait_core::session::log::read_events(&path).unwrap();
+    let cancellation = events
+        .iter()
+        .find(|event| {
+            matches!(
+                event_kind(event),
+                Some(payload::Kind::CancellationSignal(_))
+            )
+        })
+        .expect("CancellationSignal");
+    let turn = events
+        .iter()
+        .find_map(|event| match event_kind(event) {
+            Some(payload::Kind::TurnResult(result)) => Some(result),
+            _ => None,
+        })
+        .expect("TurnResult");
+    match turn.outcome.as_ref() {
+        Some(turn_result::Outcome::Cancelled(cancelled)) => {
+            assert_eq!(cancelled.signal_event_id, cancellation.id);
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+    let cancellation_index = events
+        .iter()
+        .position(|event| event.id == cancellation.id)
+        .unwrap();
+    assert!(events
+        .iter()
+        .skip(cancellation_index + 1)
+        .any(|event| { matches!(event_kind(event), Some(payload::Kind::RunCancelled(_))) }));
+    assert!(!sink
+        .diagnostics
+        .iter()
+        .any(|(diag, _)| matches!(diag, Diag::Error)));
+    let diagnostic = std::fs::read_to_string(gait_core::session::live::diagnostic_path(dir, sid))
+        .unwrap_or_default();
+    assert!(diagnostic.contains("brain_exit=signal: 15"), "{diagnostic}");
+    events
+}
+
+#[tokio::test]
+async fn stopped_mid_turn_without_finalize_is_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    set_hang(tmp.path(), 120_000);
+    let cascade = CascadeKillHandle::new();
+    let stopper = wait_then_kill(
+        &gait_core::session::live::log_path(tmp.path(), "stop1"),
+        "partial-reply",
+        &cascade,
+    );
+    let run = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_one_with_cascade(
+            tmp.path(),
+            "stop1",
+            &[append_assistant("partial-reply")],
+            &cascade,
+        ),
+    )
+    .await
+    .expect("stopping turn timed out");
+    assert!(stopper.join().unwrap());
+    assert_cancelled(tmp.path(), "stop1", &run.0);
+}
+
+#[tokio::test]
+async fn stopped_without_finalize_records_the_sinks_cancel_cause() {
+    let tmp = tempfile::tempdir().unwrap();
+    set_hang(tmp.path(), 120_000);
+    let cascade = CascadeKillHandle::new();
+    let stopper = wait_then_kill(
+        &gait_core::session::live::log_path(tmp.path(), "stop-cause"),
+        "partial-reply",
+        &cascade,
+    );
+    write_frames(tmp.path(), &[append_assistant("partial-reply")]);
+    let calls = Calls::default();
+    let session = std::sync::Arc::new(Session {
+        id: "stop-cause".into(),
+        gait_dir: tmp.path().to_path_buf(),
+        codebase_path: tmp.path().to_path_buf(),
+        assigned_by: None,
+        repos: mock_repos(&calls),
+    });
+    let mock = std::path::PathBuf::from(env!("CARGO_BIN_EXE_mock_brain"));
+    let mut driver = MockDriver {
+        codebase: tmp.path().to_path_buf(),
+        gait_bin: mock,
+    };
+    let mut sink = cause_sink();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        run_loop(
+            ArgSource::new(None),
+            &mut sink,
+            session,
+            tmp.path(),
+            "stop-cause",
+            &mut driver,
+            Some(&cascade),
+        ),
+    )
+    .await
+    .expect("stopping turn timed out")
+    .expect("run_loop");
+    assert!(stopper.join().unwrap());
+
+    let events = gait_core::session::log::read_events(&gait_core::session::live::log_path(
+        tmp.path(),
+        "stop-cause",
+    ))
+    .unwrap();
+    let cancellations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event_kind(event) {
+            Some(payload::Kind::CancellationSignal(signal)) => Some(signal),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancellations.len(), 1);
+    let cancellation = cancellations[0];
+    assert_eq!(
+        cancellation.actor_kind,
+        gait_core::proto::gait::log::v1::CancelActorKind::Orchestrator as i32
+    );
+    assert_eq!(cancellation.actor_id, "svc");
+    assert_eq!(cancellation.reason.as_deref(), Some("why"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopped_brain_signal_gets_the_sinks_cancel_cause() {
+    let tmp = tempfile::tempdir().unwrap();
+    let event = envelope::mint(
+        gait_core::proto::events::cancellation_signal(None),
+        None,
+        EventScope::Turn { run: 0, turn: 0 },
+    );
+    let event_id = event.id.clone();
+    let brain_signal = Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Append(Append { event: Some(event) })),
+    };
+    write_frames(tmp.path(), &[brain_signal]);
+    std::fs::rename(
+        tmp.path().join("mock_frames.bin"),
+        tmp.path().join("mock_frames_on_term.bin"),
+    )
+    .unwrap();
+    write_frames(tmp.path(), &[append_assistant("partial-reply")]);
+
+    let cascade = CascadeKillHandle::new();
+    let stopper = wait_then_kill(
+        &gait_core::session::live::log_path(tmp.path(), "stop-cause-brain"),
+        "partial-reply",
+        &cascade,
+    );
+    let calls = Calls::default();
+    let session = std::sync::Arc::new(Session {
+        id: "stop-cause-brain".into(),
+        gait_dir: tmp.path().to_path_buf(),
+        codebase_path: tmp.path().to_path_buf(),
+        assigned_by: None,
+        repos: mock_repos(&calls),
+    });
+    let mock = std::path::PathBuf::from(env!("CARGO_BIN_EXE_mock_brain"));
+    let mut driver = MockDriver {
+        codebase: tmp.path().to_path_buf(),
+        gait_bin: mock,
+    };
+    let mut sink = cause_sink();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        run_loop(
+            ArgSource::new(None),
+            &mut sink,
+            session,
+            tmp.path(),
+            "stop-cause-brain",
+            &mut driver,
+            Some(&cascade),
+        ),
+    )
+    .await
+    .expect("stopping turn timed out")
+    .expect("run_loop");
+    assert!(stopper.join().unwrap());
+
+    let events = gait_core::session::log::read_events(&gait_core::session::live::log_path(
+        tmp.path(),
+        "stop-cause-brain",
+    ))
+    .unwrap();
+    let cancellations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event_kind(event) {
+            Some(payload::Kind::CancellationSignal(signal)) => Some((event, signal)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancellations.len(), 1);
+    let (cancellation_event, cancellation) = cancellations[0];
+    assert_eq!(cancellation_event.id, event_id);
+    assert_eq!(
+        cancellation.actor_kind,
+        gait_core::proto::gait::log::v1::CancelActorKind::Orchestrator as i32
+    );
+    assert_eq!(cancellation.actor_id, "svc");
+    assert_eq!(cancellation.reason.as_deref(), Some("why"));
+    let turn = events
+        .iter()
+        .find_map(|event| match event_kind(event) {
+            Some(payload::Kind::TurnResult(result)) => Some(result),
+            _ => None,
+        })
+        .expect("TurnResult");
+    match turn.outcome.as_ref() {
+        Some(turn_result::Outcome::Cancelled(cancelled)) => {
+            assert_eq!(cancelled.signal_event_id, event_id);
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn stopped_before_first_signal_is_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    set_delay(tmp.path(), 120_000);
+    let cascade = CascadeKillHandle::new();
+    let pid = tmp.path().join("mock_pid");
+    let stopper = wait_then_kill(&pid, "", &cascade);
+    let run = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_one_with_cascade(tmp.path(), "stop2", &[], &cascade),
+    )
+    .await
+    .expect("stopping turn timed out");
+    assert!(stopper.join().unwrap());
+    assert_cancelled(tmp.path(), "stop2", &run.0);
+}
+
+#[tokio::test]
+async fn stopped_during_a_tool_call_says_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    set_hang(tmp.path(), 120_000);
+    let cascade = CascadeKillHandle::new();
+    let stopper = wait_then_kill(
+        &gait_core::session::live::log_path(tmp.path(), "stop3"),
+        "call-1",
+        &cascade,
+    );
+    let run = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_one_with_cascade(tmp.path(), "stop3", &[append_tool_call("call-1")], &cascade),
+    )
+    .await
+    .expect("stopping turn timed out");
+    assert!(stopper.join().unwrap());
+    let events = assert_cancelled(tmp.path(), "stop3", &run.0);
+    assert!(events.iter().any(|event| matches!(event_kind(event), Some(payload::Kind::ToolResult(result)) if result.call_id == "call-1" && result.output.contains("cancelled"))));
+}
+
+#[tokio::test]
+async fn brain_killed_without_a_stop_is_a_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    set_hang(tmp.path(), 120_000);
+    let cascade = CascadeKillHandle::new();
+    let log_path = gait_core::session::live::log_path(tmp.path(), "stop4");
+    let dir = tmp.path().to_path_buf();
+    let stopper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&log_path).is_ok_and(|text| text.contains("partial-reply")) {
+                if let Some(pid) = std::fs::read_to_string(dir.join("mock_pid"))
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok())
+                {
+                    unsafe { libc::kill(pid, libc::SIGTERM) };
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+    let run = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_one_with_cascade(
+            tmp.path(),
+            "stop4",
+            &[diagnostic_ping(), append_assistant("partial-reply")],
+            &cascade,
+        ),
+    )
+    .await
+    .expect("brain kill timed out");
+    assert!(stopper.join().unwrap());
+    let log_path = gait_core::session::live::log_path(tmp.path(), "stop4");
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("LLM timed out"));
+    assert!(log.contains("brain_exit=signal: 15"));
+    let events = gait_core::session::log::read_events(&log_path).unwrap();
+    assert!(!events.iter().any(|event| matches!(
+        event_kind(event),
+        Some(payload::Kind::CancellationSignal(_))
+    )));
+    assert!(matches!(
+        run.0.results[0].turns[0].outcome,
+        Some(turn_result::Outcome::Failed(_))
+    ));
+}

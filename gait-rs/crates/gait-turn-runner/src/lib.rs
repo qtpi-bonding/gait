@@ -191,6 +191,9 @@ impl TurnSink for DirectSink<'_> {
     fn failure_recorded(&mut self) {
         self.inner.failure_recorded();
     }
+    fn cancel_cause(&mut self) -> Option<gait_core::proto::events::CancelCause> {
+        self.inner.cancel_cause()
+    }
 }
 
 /// Single-turn source: yields exactly one `Input([user_turn, context_status])` then `None`.
@@ -858,5 +861,34 @@ mod tests {
             base,
             "no profile at all still falls back to the disk-config default"
         );
+    }
+
+    #[test]
+    fn direct_sink_forwards_the_cancel_cause() {
+        struct CauseSink {
+            cause: Option<gait_core::proto::events::CancelCause>,
+        }
+
+        impl TurnSink for CauseSink {
+            fn item(&mut self, _item: &StreamItem) {}
+            fn result(&mut self, _result: &RunResult) {}
+            fn session_id(&mut self, _id: &str) {}
+            fn diagnostic(&mut self, _level: Diag, _msg: &str) {}
+            fn cancel_cause(&mut self) -> Option<gait_core::proto::events::CancelCause> {
+                self.cause.clone()
+            }
+        }
+
+        let cause = gait_core::proto::events::CancelCause {
+            kind: gait_core::proto::gait::log::v1::CancelActorKind::User,
+            id: "actor-1".into(),
+            reason: Some("stopped for a test".into()),
+        };
+        let mut inner = CauseSink {
+            cause: Some(cause.clone()),
+        };
+        let mut direct = DirectSink::new(&mut inner);
+
+        assert_eq!(direct.cancel_cause(), Some(cause));
     }
 }

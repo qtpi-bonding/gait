@@ -266,6 +266,16 @@ pub async fn run_one(
     session_id: &str,
     signals: &[Signal],
 ) -> (RecordingSink, Calls) {
+    let cascade = CascadeKillHandle::new();
+    run_one_with_cascade(gait_dir, session_id, signals, &cascade).await
+}
+
+pub async fn run_one_with_cascade(
+    gait_dir: &Path,
+    session_id: &str,
+    signals: &[Signal],
+    cascade: &CascadeKillHandle,
+) -> (RecordingSink, Calls) {
     write_frames(gait_dir, signals);
     let mock = PathBuf::from(env!("CARGO_BIN_EXE_mock_brain"));
     let calls = Calls::default();
@@ -282,7 +292,6 @@ pub async fn run_one(
         gait_bin: mock,
     };
     let source = ArgSource::new(None); // one Resume then EOF
-    let cascade = CascadeKillHandle::new();
     run_loop(
         source,
         &mut sink,
@@ -290,7 +299,7 @@ pub async fn run_one(
         gait_dir,
         session_id,
         &mut driver,
-        Some(&cascade),
+        Some(cascade),
     )
     .await
     .expect("run_loop");

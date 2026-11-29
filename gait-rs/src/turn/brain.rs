@@ -348,7 +348,7 @@ pub async fn run_brain(config: BrainConfig, gait_dir: PathBuf, codebase_path: Pa
     // Teardown SIGTERM guard (mirrors `crate::turn::hand::install_sigterm_guard`,
     // but cancels the live turn gracefully instead of hard-exiting — the brain
     // owns an in-flight `run_turn`, not a short-lived tool call). The spine's
-    // `kill_all` sends this SIGTERM before its 300ms→SIGKILL escalation; wiring
+    // `Containment::stop` sends this SIGTERM before its 300ms→SIGKILL escalation; wiring
     // it to `driver.cancel` lets `run_turn` observe cancellation at its checked
     // points and return `TurnResult::Cancelled` instead of being signal-killed.
     #[cfg(unix)]
@@ -536,7 +536,7 @@ struct BrainDriver {
     initial_git: crate::turn::GitSnapshot,
     processes: Vec<(String, i32, bool, String)>,
     /// Live per-turn cancellation token (Task: wire turn cancellation). A
-    /// teardown SIGTERM (sent by the spine's `kill_all` before its 300ms→SIGKILL
+    /// teardown SIGTERM (sent by `Containment::stop` before its 300ms→SIGKILL
     /// escalation — see `crate::turn::hand::install_sigterm_guard` for the same
     /// signal on the hand side) cancels this instead of the process dying by
     /// default disposition, so the in-flight turn gets a chance to finish via

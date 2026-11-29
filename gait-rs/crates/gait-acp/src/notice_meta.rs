@@ -62,8 +62,9 @@ fn notice_reason(notice: &serde_json::Map<String, serde_json::Value>) -> Option<
     }
 }
 
-/// Appends the turn's `CancellationSignal` after an ACP cancel. The brain is
-/// killed by the cascade before it can finalize, so nothing else records one.
+/// Appends the turn's `CancellationSignal` after an ACP cancel only when
+/// neither the brain nor the spine has already recorded one. A signal
+/// recorded by the spine is attributed from the sink's `cancel_cause`.
 /// Skipped when this turn's log already holds one, so there is never more than one.
 pub fn record_cancellation(
     gait_dir: &std::path::Path,

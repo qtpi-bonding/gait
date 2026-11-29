@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::config::SandboxConfig;
 use crate::port::output::TurnSink;
+use crate::proto::events::CancelCause;
 use crate::proto::gait::sandbox::v1::{signal, Notify};
 use crate::tools::spawn_agent::wall_clock_secs;
 use crate::turn::nerve;
@@ -19,6 +20,28 @@ use super::handlers::{self, tool::run_tool_as_spine, TurnCtx};
 use super::lifecycle::{self, brain_argv, ProfileInputs, TurnMode};
 use super::preview::enrich_permissions_preview;
 use super::watchdog::{SpinePhase, Watchdog};
+
+fn attribute_cancellation(
+    evt: &mut crate::proto::gait::log::v1::Event,
+    cause: Option<CancelCause>,
+) {
+    let Some(cause) = cause else { return };
+    let Some(crate::proto::gait::log::v1::event::Body::Payload(payload)) = evt.body.as_mut() else {
+        return;
+    };
+    let Some(crate::proto::gait::log::v1::payload::Kind::CancellationSignal(signal)) =
+        payload.kind.as_mut()
+    else {
+        return;
+    };
+    if *signal == Default::default() {
+        if let crate::proto::gait::log::v1::event::Body::Payload(new_payload) =
+            crate::proto::events::cancellation_signal(Some(&cause))
+        {
+            payload.kind = new_payload.kind;
+        }
+    }
+}
 
 #[cfg(feature = "telemetry")]
 fn turn_outcome(
@@ -615,17 +638,22 @@ async fn relay_brain_turn_inner(
     .await;
     // A brain that died starting up explains itself on stderr: forward that first.
     if let Err(error) = sent {
-        let brain_exit = super::brain_exit::name_early_exit(
-            &mut child,
-            &mut stderr_copy,
-            &stderr_tail,
-            &diag,
-            brain_pid,
-        )
-        .await;
-        return Err(error.context(format!(
-            "the brain did not take its init (brain_exit={brain_exit})"
-        )));
+        if group.stop_requested() {
+            // The stop closes the brain's pipe shortly after terminating it;
+            // let the read loop classify that EOF as a cancellation.
+        } else {
+            let brain_exit = super::brain_exit::name_early_exit(
+                &mut child,
+                &mut stderr_copy,
+                &stderr_tail,
+                &diag,
+                brain_pid,
+            )
+            .await;
+            return Err(error.context(format!(
+                "the brain did not take its init (brain_exit={brain_exit})"
+            )));
+        }
     }
 
     let mut state = RelayState::new();
@@ -657,7 +685,17 @@ async fn relay_brain_turn_inner(
                 // synthesize_aborted_if_missing has something to synthesize
                 // from; otherwise a real failure silently vanishes as a false
                 // "success".
-                if state.ever_active {
+                if group.stop_requested() {
+                    let _ = super::brain_exit::name_stopped_exit(
+                        &mut child,
+                        &mut stderr_copy,
+                        &stderr_tail,
+                        &diag,
+                        brain_pid,
+                        state.watchdog.phase(),
+                    )
+                    .await;
+                } else if state.ever_active {
                     let brain_exit = super::brain_exit::describe_exit(&mut child).await;
                     super::brain_exit::settle(&mut stderr_copy).await;
                     let error = e.to_string();
@@ -785,6 +823,9 @@ async fn relay_brain_turn_inner(
             }
             Some(signal::Body::Append(append)) => {
                 if let Some(mut evt) = append.event {
+                    if group.stop_requested() {
+                        attribute_cancellation(&mut evt, sink.cancel_cause());
+                    }
                     // Track in-flight ToolCall / ToolResult pairs by call_id.
                     // On cancel, any remaining pending_calls are orphans that need
                     // a synthesized ToolResult so retrace reconstructs cleanly.
@@ -1073,7 +1114,94 @@ mod tests {
     }
 
     use super::*;
+    use crate::proto::envelope::{self, EventScope};
+    use crate::proto::events;
     use crate::proto::gait::log::v1::ToolResult;
+
+    fn cancellation_event(
+        signal: crate::proto::gait::log::v1::CancellationSignal,
+    ) -> crate::proto::gait::log::v1::Event {
+        envelope::mint(
+            crate::proto::gait::log::v1::event::Body::Payload(
+                crate::proto::gait::log::v1::Payload {
+                    kind: Some(
+                        crate::proto::gait::log::v1::payload::Kind::CancellationSignal(signal),
+                    ),
+                },
+            ),
+            None,
+            EventScope::Session,
+        )
+    }
+
+    fn cancel_cause() -> CancelCause {
+        CancelCause {
+            kind: crate::proto::gait::log::v1::CancelActorKind::Orchestrator,
+            id: "svc".into(),
+            reason: Some("why".into()),
+        }
+    }
+
+    #[test]
+    fn attribute_cancellation_default_signal_gets_cause() {
+        let mut event = cancellation_event(Default::default());
+        attribute_cancellation(&mut event, Some(cancel_cause()));
+        assert_eq!(
+            crate::turn::event_kind(&event),
+            crate::turn::event_kind(&cancellation_event(
+                match events::cancellation_signal(Some(&cancel_cause())) {
+                    crate::proto::gait::log::v1::event::Body::Payload(payload) => {
+                        match payload.kind.unwrap() {
+                            crate::proto::gait::log::v1::payload::Kind::CancellationSignal(
+                                signal,
+                            ) => signal,
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn attribute_cancellation_existing_cause_is_kept() {
+        let signal = crate::proto::gait::log::v1::CancellationSignal {
+            actor_kind: crate::proto::gait::log::v1::CancelActorKind::User as i32,
+            actor_id: "user".into(),
+            reason: Some("stop".into()),
+        };
+        let mut event = cancellation_event(signal.clone());
+        attribute_cancellation(&mut event, Some(cancel_cause()));
+        assert!(matches!(
+            crate::turn::event_kind(&event),
+            Some(crate::proto::gait::log::v1::payload::Kind::CancellationSignal(actual))
+                if actual == signal
+        ));
+    }
+
+    #[test]
+    fn attribute_cancellation_without_cause_leaves_default() {
+        let mut event = cancellation_event(Default::default());
+        attribute_cancellation(&mut event, None);
+        assert!(matches!(
+            crate::turn::event_kind(&event),
+            Some(crate::proto::gait::log::v1::payload::Kind::CancellationSignal(signal))
+                if signal == Default::default()
+        ));
+    }
+
+    #[test]
+    fn attribute_cancellation_other_event_is_untouched() {
+        let mut event = envelope::mint(
+            events::tool_call("call".into(), "read".into(), &serde_json::json!({})),
+            None,
+            EventScope::Session,
+        );
+        let original = event.clone();
+        attribute_cancellation(&mut event, Some(cancel_cause()));
+        assert_eq!(event, original);
+    }
 
     /// Mirrors the bookkeeping done in the `Append` arm's `ToolResult` match: pops
     /// the originating tool name from `pending_calls` and, if it is one of the

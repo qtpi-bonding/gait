@@ -853,6 +853,7 @@ pub struct AcpTurnSink {
     cx: ConnectionTo<Client>,
     session_id: SessionId,
     result: Option<RunResult>,
+    cause: crate::notice_meta::CauseSlot,
 }
 
 impl AcpTurnSink {
@@ -861,7 +862,12 @@ impl AcpTurnSink {
             cx,
             session_id,
             result: None,
+            cause: Default::default(),
         }
+    }
+    pub fn with_cause_slot(mut self, slot: crate::notice_meta::CauseSlot) -> Self {
+        self.cause = slot;
+        self
     }
     pub fn take_result(&mut self) -> Option<RunResult> {
         self.result.take()
@@ -886,6 +892,9 @@ impl TurnSink for AcpTurnSink {
     }
     fn session_id(&mut self, _id: &str) {}
     fn diagnostic(&mut self, _level: Diag, _msg: &str) {}
+    fn cancel_cause(&mut self) -> Option<gait_core::proto::events::CancelCause> {
+        self.cause.lock().unwrap().clone()
+    }
 }
 
 #[cfg(test)]

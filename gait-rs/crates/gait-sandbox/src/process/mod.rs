@@ -9,6 +9,9 @@ pub mod scope;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
 pub trait Containment: Send + Sync {
     /// Spawn a child INSIDE the cascade group; returns the Child so the owner
     /// can waitpid it (no zombies — S4).
@@ -30,6 +33,15 @@ pub trait Containment: Send + Sync {
     fn spawn_detached(&self, cmd: Command) -> io::Result<(Child, i32)>;
     /// Reap the whole group; idempotent; waitpids owned children.
     fn kill_all(&self) -> io::Result<()>;
+    /// A requested stop (a signal or a cancel): record that it was requested,
+    /// send SIGTERM to every enrolled process, and SIGKILL whatever is still
+    /// alive `STOP_GRACE` later. Blocks for that long, so a caller that exits
+    /// right after cannot lose the SIGKILL. Detached processes are not touched.
+    /// Does not reap: `kill_all` at teardown does that, so the owner can still
+    /// read how a child ended.
+    fn stop(&self) -> io::Result<()>;
+    /// Whether `stop` was called on this group.
+    fn stop_requested(&self) -> bool;
     /// The handle to pass to a blocking subagent as `--cascade-group` (so it
     /// enrolls its own work into THIS group). `None` if not yet realized.
     fn handle(&self) -> Option<String>;
@@ -196,10 +208,24 @@ fn cfg_if_establish(inherited: Option<String>) -> Arc<dyn Containment> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn cfg_if_establish(inherited: Option<String>) -> Arc<dyn Containment> {
     let _ = inherited;
-    Arc::new(NoopContainment)
+    Arc::new(NoopContainment::new())
 }
 
-pub struct NoopContainment;
+pub struct NoopContainment {
+    stop_requested: std::sync::atomic::AtomicBool,
+}
+impl NoopContainment {
+    pub fn new() -> Self {
+        Self {
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+impl Default for NoopContainment {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Containment for NoopContainment {
     fn spawn_enrolled(&self, mut cmd: Command) -> io::Result<Child> {
         cmd.spawn()
@@ -215,6 +241,15 @@ impl Containment for NoopContainment {
     }
     fn kill_all(&self) -> io::Result<()> {
         Ok(())
+    }
+    fn stop(&self) -> io::Result<()> {
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+    fn stop_requested(&self) -> bool {
+        self.stop_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
     fn handle(&self) -> Option<String> {
         None
@@ -237,6 +272,7 @@ mod macos {
         owned: Mutex<Vec<i32>>, // pids we waitpid in kill_all (S4) — store pids, not Child (no transmute)
         inherited: bool,
         killed: AtomicBool, // arm the SIGKILL timer once (review S2)
+        stop_requested: AtomicBool,
     }
     impl CascadeGroup {
         pub fn new(inherited: Option<String>) -> Self {
@@ -249,6 +285,7 @@ mod macos {
                 owned: Mutex::new(Vec::new()),
                 inherited: inherited.is_some(),
                 killed: AtomicBool::new(false),
+                stop_requested: AtomicBool::new(false),
             }
         }
     }
@@ -359,6 +396,29 @@ mod macos {
                 }
             }
             Ok(())
+        }
+        fn stop(&self) -> io::Result<()> {
+            self.stop_requested.store(true, Ordering::SeqCst);
+            let pgid = self.pgid.load(Ordering::SeqCst);
+            if pgid > 0 && !self.inherited {
+                if !self.killed.load(Ordering::SeqCst) {
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGTERM);
+                    }
+                    std::thread::sleep(STOP_GRACE);
+                    if unsafe { libc::killpg(pgid, 0) } == 0 {
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGKILL);
+                        }
+                    }
+                } else {
+                    std::thread::sleep(STOP_GRACE);
+                }
+            }
+            Ok(())
+        }
+        fn stop_requested(&self) -> bool {
+            self.stop_requested.load(Ordering::SeqCst)
         }
         fn handle(&self) -> Option<String> {
             let p = self.pgid.load(Ordering::SeqCst);
@@ -526,6 +586,8 @@ mod linux {
         inherited: bool,
         /// Arm SIGKILL once only.
         killed: AtomicBool,
+        /// Set when a caller explicitly requests a stop.
+        stop_requested: AtomicBool,
         /// Detached-sibling cgroup path (used by spawn_detached in cgroup mode).
         detached_dir: Mutex<Option<std::path::PathBuf>>,
     }
@@ -542,6 +604,7 @@ mod linux {
                 owned: Mutex::new(Vec::new()),
                 inherited: false,
                 killed: AtomicBool::new(false),
+                stop_requested: AtomicBool::new(false),
                 detached_dir: Mutex::new(None),
             }
         }
@@ -565,6 +628,7 @@ mod linux {
                 owned: Mutex::new(Vec::new()),
                 inherited: true,
                 killed: AtomicBool::new(false),
+                stop_requested: AtomicBool::new(false),
                 detached_dir: Mutex::new(None),
             }
         }
@@ -578,6 +642,62 @@ mod linux {
                 let _ = std::fs::write(dir.join("cgroup.procs"), pid.to_string());
             }
         }
+    }
+
+    fn cgroup_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut dirs = vec![dir.to_path_buf()];
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    dirs.extend(cgroup_dirs(&entry.path()));
+                }
+            }
+        }
+        dirs
+    }
+
+    fn kill_cgroup(dir: &std::path::Path) {
+        let kill_file = dir.join("cgroup.kill");
+        if kill_file.exists() {
+            let _ = std::fs::write(&kill_file, "1");
+            return;
+        }
+        if let Ok(contents) = std::fs::read_to_string(dir.join("cgroup.procs")) {
+            for line in contents.lines() {
+                if let Ok(pid) = line.trim().parse::<i32>() {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    fn term_cgroup(dir: &std::path::Path, self_pid: i32) {
+        for group in cgroup_dirs(dir) {
+            if let Ok(contents) = std::fs::read_to_string(group.join("cgroup.procs")) {
+                for line in contents.lines() {
+                    if let Ok(pid) = line.trim().parse::<i32>() {
+                        if pid > 0 && pid != self_pid {
+                            unsafe {
+                                libc::kill(pid, libc::SIGTERM);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_our_child(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(after_comm) = stat.rfind(')') else {
+            return false;
+        };
+        let fields: Vec<&str> = stat[after_comm + 1..].split_whitespace().collect();
+        fields.get(1).and_then(|ppid| ppid.parse::<u32>().ok()) == Some(std::process::id())
     }
 
     impl Drop for CgroupContainment {
@@ -730,22 +850,7 @@ mod linux {
                 // The `inherited` flag only controls cleanup (rmdir), not the kill.
                 if !self.killed.swap(true, Ordering::SeqCst) {
                     if let Some(ref dir) = self.cgroup_dir {
-                        let kill_file = dir.join("cgroup.kill");
-                        if kill_file.exists() {
-                            let _ = std::fs::write(&kill_file, "1");
-                        } else {
-                            // Fallback: SIGKILL every pid in cgroup.procs
-                            let procs_path = dir.join("cgroup.procs");
-                            if let Ok(contents) = std::fs::read_to_string(&procs_path) {
-                                for line in contents.lines() {
-                                    if let Ok(pid) = line.trim().parse::<i32>() {
-                                        unsafe {
-                                            libc::kill(pid, libc::SIGKILL);
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        kill_cgroup(dir);
                     }
                 }
             } else {
@@ -780,6 +885,50 @@ mod linux {
                 }
             }
             Ok(())
+        }
+
+        fn stop(&self) -> io::Result<()> {
+            self.stop_requested.store(true, Ordering::SeqCst);
+            if let Some(ref dir) = self.cgroup_dir {
+                if self.inherited {
+                    // Inherited cgroup members belong to the parent; only ask our
+                    // explicitly owned children to stop.
+                    let pids = self.owned.lock().unwrap().clone();
+                    for pid in pids {
+                        if pid > 0 && is_our_child(pid) {
+                            unsafe {
+                                libc::kill(pid, libc::SIGTERM);
+                            }
+                        }
+                    }
+                } else {
+                    term_cgroup(dir, std::process::id() as i32);
+                }
+                std::thread::sleep(STOP_GRACE);
+                kill_cgroup(dir);
+            } else {
+                let pgid = self.pgid.load(Ordering::SeqCst);
+                if pgid > 0 && !self.inherited {
+                    if !self.killed.load(Ordering::SeqCst) {
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGTERM);
+                        }
+                        std::thread::sleep(STOP_GRACE);
+                        if unsafe { libc::killpg(pgid, 0) } == 0 {
+                            unsafe {
+                                libc::killpg(pgid, libc::SIGKILL);
+                            }
+                        }
+                    } else {
+                        std::thread::sleep(STOP_GRACE);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn stop_requested(&self) -> bool {
+            self.stop_requested.load(Ordering::SeqCst)
         }
 
         fn handle(&self) -> Option<String> {
@@ -851,6 +1000,344 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::os::unix::process::ExitStatusExt;
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+
+        fn test_dir() -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "gait-stop-test-{}-{}",
+                std::process::id(),
+                NEXT_CGROUP_ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).expect("create test directory");
+            dir
+        }
+
+        fn process_group_containment() -> CgroupContainment {
+            CgroupContainment {
+                cgroup_dir: None,
+                pgid: AtomicI32::new(0),
+                owned: Mutex::new(Vec::new()),
+                inherited: false,
+                killed: AtomicBool::new(false),
+                stop_requested: AtomicBool::new(false),
+                detached_dir: Mutex::new(None),
+            }
+        }
+
+        fn wait_ready(path: &std::path::Path) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if path.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("child did not become ready: {}", path.display());
+        }
+
+        fn wait_dead(child: &mut Child, deadline: Duration) -> Option<std::process::ExitStatus> {
+            let end = Instant::now() + deadline;
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    return Some(status);
+                }
+                if Instant::now() >= end {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn kill_and_wait(child: &mut Child) {
+            if child.try_wait().expect("try_wait before cleanup").is_none() {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+
+        fn enrolled_script(
+            containment: &CgroupContainment,
+            script: &str,
+            ready: &std::path::Path,
+            mark: Option<&std::path::Path>,
+        ) -> Child {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script).env("READY", ready);
+            if let Some(mark) = mark {
+                cmd.env("MARK", mark);
+            }
+            containment
+                .configure_enrolled(&mut cmd)
+                .expect("configure enrolled child");
+            let child = cmd.spawn().expect("spawn enrolled child");
+            containment.register_pid(child.id() as i32);
+            child
+        }
+
+        fn owner_for_mode(cgroup: bool) -> Option<CgroupContainment> {
+            if cgroup {
+                let c = CgroupContainment::new_owner();
+                if c.cgroup_dir.is_none() {
+                    eprintln!("skipped: no cgroup v2 delegation");
+                    return None;
+                }
+                eprintln!("containment mode: cgroup");
+                Some(c)
+            } else {
+                eprintln!("containment mode: process-group");
+                Some(process_group_containment())
+            }
+        }
+
+        fn test_sigterm_first(cgroup: bool) {
+            let Some(c) = owner_for_mode(cgroup) else {
+                return;
+            };
+            let dir = test_dir();
+            let ready = dir.join("ready");
+            let mark = dir.join("mark");
+            let script = "trap 'echo got > \"$MARK\"; exit 0' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut child = enrolled_script(&c, script, &ready, Some(&mark));
+            wait_ready(&ready);
+            assert!(!c.stop_requested());
+            c.stop().expect("stop");
+            assert!(c.stop_requested());
+            let status = wait_dead(&mut child, Duration::from_secs(2));
+            if status.is_none() {
+                kill_and_wait(&mut child);
+            }
+            assert!(status.expect("child did not exit after stop").success());
+            assert!(mark.exists(), "SIGTERM trap did not run");
+            let _ = c.kill_all();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        fn test_sigkill_ignoring_term(cgroup: bool) {
+            let Some(c) = owner_for_mode(cgroup) else {
+                return;
+            };
+            let dir = test_dir();
+            let ready = dir.join("ready");
+            let script = "trap '' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut child = enrolled_script(&c, script, &ready, None);
+            wait_ready(&ready);
+            let started = Instant::now();
+            c.stop().expect("stop");
+            let elapsed = started.elapsed();
+            let status = wait_dead(&mut child, Duration::from_secs(2));
+            if status.is_none() {
+                kill_and_wait(&mut child);
+            }
+            let status = status.expect("child did not exit after stop");
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            assert!(
+                elapsed >= Duration::from_millis(250),
+                "stop returned too soon: {elapsed:?}"
+            );
+            let _ = c.kill_all();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        fn test_spares_detached_peer(cgroup: bool) {
+            let Some(c) = owner_for_mode(cgroup) else {
+                return;
+            };
+            let dir = test_dir();
+            let ready = dir.join("ready");
+            let enrolled_ready = dir.join("enrolled-ready");
+            let script = "trap '' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut enrolled = enrolled_script(&c, script, &enrolled_ready, None);
+            wait_ready(&enrolled_ready);
+
+            let peer_script = "if [ -n \"$1\" ]; then echo $$ > \"$1/cgroup.procs\"; fi; : > \"$READY\"; exec sleep 60";
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(peer_script).env("READY", &ready);
+            let (mut peer, _) = c.spawn_detached(cmd).expect("spawn detached peer");
+            wait_ready(&ready);
+            c.stop().expect("stop");
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(peer.try_wait().expect("try_wait peer").is_none());
+            kill_and_wait(&mut peer);
+            kill_and_wait(&mut enrolled);
+            let _ = c.kill_all();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn stop_sends_sigterm_first_in_cgroup_mode() {
+            test_sigterm_first(true);
+        }
+
+        #[test]
+        fn stop_sends_sigterm_first_in_process_group_mode() {
+            test_sigterm_first(false);
+        }
+
+        #[test]
+        fn stop_sigkills_what_ignores_sigterm_in_cgroup_mode() {
+            test_sigkill_ignoring_term(true);
+        }
+
+        #[test]
+        fn stop_sigkills_what_ignores_sigterm_in_process_group_mode() {
+            test_sigkill_ignoring_term(false);
+        }
+
+        #[test]
+        fn stop_spares_a_detached_peer_in_cgroup_mode() {
+            test_spares_detached_peer(true);
+        }
+
+        #[test]
+        fn stop_spares_a_detached_peer_in_process_group_mode() {
+            test_spares_detached_peer(false);
+        }
+
+        #[test]
+        fn kill_all_after_stop_still_kills_at_once_in_cgroup_mode() {
+            let Some(c) = owner_for_mode(true) else {
+                return;
+            };
+            let dir = test_dir();
+            let ready = dir.join("ready");
+            let mut child = enrolled_script(
+                &c,
+                "trap '' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done",
+                &ready,
+                None,
+            );
+            wait_ready(&ready);
+            let c = Arc::new(c);
+            let stopper = Arc::clone(&c);
+            let thread = std::thread::spawn(move || stopper.stop().expect("stop"));
+            while !c.stop_requested() {
+                std::thread::yield_now();
+            }
+            let kill_started = Instant::now();
+            c.kill_all().expect("kill_all");
+            let kill_elapsed = kill_started.elapsed();
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let dead = loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break true,
+                    Ok(None) => {}
+                    Err(error) if error.raw_os_error() == Some(libc::ECHILD) => break true,
+                    Err(error) => panic!("try_wait: {error}"),
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            thread.join().expect("stop thread");
+            assert!(dead, "child survived kill_all");
+            assert!(kill_elapsed < Duration::from_millis(200));
+            let _ = std::fs::remove_dir_all(dir);
+            drop(c);
+        }
+
+        #[test]
+        fn inherited_stop_skips_an_owned_pid_that_is_not_our_child_in_cgroup_mode() {
+            let Some(owner) = owner_for_mode(true) else {
+                return;
+            };
+            let dir = test_dir();
+            let ready = dir.join("ready");
+            let mark = dir.join("mark");
+            let pidfile = dir.join("pid");
+            let go = dir.join("go");
+            let grandchild = r#"trap 'echo got > "$MARK"; exit 0' TERM; : > "$READY"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done"#;
+            let outer = r#"i=0; while [ ! -e "$GO" ] && [ $i -lt 1200 ]; do sleep 0.01; i=$((i+1)); done; sh -c "$GRANDCHILD" & echo $! > "$PIDFILE"; wait"#;
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(outer)
+                .env("READY", &ready)
+                .env("MARK", &mark)
+                .env("PIDFILE", &pidfile)
+                .env("GO", &go)
+                .env("GRANDCHILD", grandchild);
+            owner
+                .configure_enrolled(&mut cmd)
+                .expect("configure enrolled child");
+            let mut owner_child = cmd.spawn().expect("spawn enrolled child");
+            owner.register_pid(owner_child.id() as i32);
+            std::fs::write(&go, "").expect("write go file");
+            wait_ready(&ready);
+            let pid_deadline = Instant::now() + Duration::from_secs(10);
+            let grandchild_pid = loop {
+                if let Ok(contents) = std::fs::read_to_string(&pidfile) {
+                    if let Ok(pid) = contents.trim().parse::<i32>() {
+                        break pid;
+                    }
+                }
+                if Instant::now() >= pid_deadline {
+                    panic!("grandchild pidfile did not contain a number");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(
+                unsafe { libc::kill(grandchild_pid, 0) },
+                0,
+                "grandchild must be alive before stop"
+            );
+            let procs =
+                std::fs::read_to_string(format!("{}/cgroup.procs", owner.handle().unwrap()))
+                    .expect("read cgroup.procs");
+            assert!(
+                procs
+                    .lines()
+                    .any(|line| line.trim() == grandchild_pid.to_string()),
+                "grandchild must be in the owner's cgroup: {procs}"
+            );
+            let inherited = CgroupContainment::new_inherited(owner.handle().unwrap());
+            inherited.owned.lock().unwrap().push(grandchild_pid);
+            inherited.stop().expect("inherited stop");
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !mark.exists(),
+                "inherited stop signaled a pid that is not our child"
+            );
+            let _ = owner.kill_all();
+            let _ = owner_child.wait();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn inherited_stop_does_not_sigterm_the_parents_processes_in_cgroup_mode() {
+            let Some(owner) = owner_for_mode(true) else {
+                return;
+            };
+            let dir = test_dir();
+            let owner_ready = dir.join("owner-ready");
+            let owner_mark = dir.join("owner-mark");
+            let inherited_ready = dir.join("inherited-ready");
+            let inherited_mark = dir.join("inherited-mark");
+            let script = "trap 'echo got > \"$MARK\"; exit 0' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut owner_child = enrolled_script(&owner, script, &owner_ready, Some(&owner_mark));
+            wait_ready(&owner_ready);
+            let inherited = CgroupContainment::new_inherited(owner.handle().unwrap());
+            let mut inherited_child =
+                enrolled_script(&inherited, script, &inherited_ready, Some(&inherited_mark));
+            wait_ready(&inherited_ready);
+            inherited.stop().expect("inherited stop");
+            let inherited_status = wait_dead(&mut inherited_child, Duration::from_secs(2));
+            let owner_status = wait_dead(&mut owner_child, Duration::from_secs(2));
+            if inherited_status.is_none() {
+                kill_and_wait(&mut inherited_child);
+            }
+            if owner_status.is_none() {
+                kill_and_wait(&mut owner_child);
+            }
+            assert!(
+                inherited_mark.exists(),
+                "inherited child did not get SIGTERM"
+            );
+            assert!(!owner_mark.exists(), "owner child unexpectedly got SIGTERM");
+            let _ = owner.kill_all();
+            let _ = std::fs::remove_dir_all(dir);
+        }
 
         /// On Linux: enroll a child, kill_all → child must be dead.
         #[test]

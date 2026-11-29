@@ -51,11 +51,36 @@ pub fn run() {
         return;
     }
 
+    // mock_frames_on_term.bin: hold SIGTERM until normal frames are written,
+    // then replay this fixture before exiting.
+    #[cfg(unix)]
+    let frames_on_term = dir.join("mock_frames_on_term.bin").exists();
+    #[cfg(unix)]
+    let mut signals = unsafe {
+        // SAFETY: zeroed storage is immediately initialized by sigemptyset.
+        std::mem::zeroed::<libc::sigset_t>()
+    };
+    #[cfg(unix)]
+    if frames_on_term {
+        unsafe {
+            // SAFETY: signals is valid storage for the signal-set operations.
+            libc::sigemptyset(&mut signals);
+            // SAFETY: signals is initialized and SIGTERM is a valid signal.
+            libc::sigaddset(&mut signals, libc::SIGTERM);
+            // SAFETY: signals is initialized; changing this thread's mask is intentional.
+            libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
+        }
+    }
+
     let mut stdin = std::io::stdin();
     let init = read_one_frame(&mut stdin).and_then(|signal| match signal.body {
         Some(signal::Body::BrainInit(init)) => Some(init),
         _ => None,
     }); // consume BrainInit so the spine's write completes
+    let pid_tmp = dir.join("mock_pid.tmp");
+    std::fs::write(&pid_tmp, std::process::id().to_string())
+        .expect("mock_brain: could not write pid");
+    std::fs::rename(pid_tmp, dir.join("mock_pid")).expect("mock_brain: could not publish pid");
     let (run, turn) = current_scope(init);
 
     // mock_delay_ms: sleep BEFORE sending frames (brain appears silent during delay).
@@ -129,6 +154,26 @@ pub fn run() {
             let _ = stdout.write_all(&rewritten);
             let _ = stdout.flush();
         }
+    }
+
+    #[cfg(unix)]
+    if frames_on_term {
+        let mut signal = 0;
+        unsafe {
+            // SAFETY: signals is initialized and signal is writable storage.
+            // SAFETY: SIGALRM is not blocked and its default action ends the mock, so an unstopped mock cannot live on; this is the same 120 s used by mock_hang_ms fixtures.
+            libc::alarm(120);
+            libc::sigwait(&signals, &mut signal);
+        }
+        if let Ok(bytes) = std::fs::read(dir.join("mock_frames_on_term.bin")) {
+            stdout
+                .write_all(&bytes)
+                .expect("mock_brain: could not write the on-term frames");
+            stdout
+                .flush()
+                .expect("mock_brain: could not flush the on-term frames");
+        }
+        return;
     }
 
     // mock_hang_ms: sleep AFTER sending frames (brain sends output then hangs).

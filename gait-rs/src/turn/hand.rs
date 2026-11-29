@@ -67,7 +67,7 @@ fn deny_home_unresolved_message(
 
 // ── sigterm guard ─────────────────────────────────────────────────────────────
 
-/// On a teardown SIGTERM (sent by the spine's `kill_all` before its 300ms→SIGKILL
+/// On a teardown SIGTERM (sent by `Containment::stop` before its 300ms→SIGKILL
 /// escalation), SIGKILL the in-flight command's subtree so an own-process-group
 /// command isn't orphaned, then exit. No-op-ish if no command is running.
 #[cfg(unix)]

@@ -1,4 +1,5 @@
 //! Agnostic turn-output port: classify channel items + the TurnSink contract.
+use crate::proto::events::CancelCause;
 use crate::proto::gait::log::v1::{
     event, payload, stream_item, Event, RunResult, SessionStart, StreamItem,
 };
@@ -50,6 +51,11 @@ pub trait TurnSink {
     /// The turn recorded its own failure as an error record (default no-op).
     /// Per-turn, so a caller can tell its own failure was recorded.
     fn failure_recorded(&mut self) {}
+    /// Who cancelled the running turn and why, when the sink's owner knows. The
+    /// spine records it on the turn's `CancellationSignal` after a requested stop.
+    fn cancel_cause(&mut self) -> Option<CancelCause> {
+        None
+    }
 }
 
 /// Forwarding impl so a `&mut dyn TurnSink` trait object (and reborrows of one)
@@ -76,6 +82,9 @@ impl TurnSink for &mut dyn TurnSink {
     }
     fn failure_recorded(&mut self) {
         (**self).failure_recorded();
+    }
+    fn cancel_cause(&mut self) -> Option<CancelCause> {
+        (**self).cancel_cause()
     }
 }
 
