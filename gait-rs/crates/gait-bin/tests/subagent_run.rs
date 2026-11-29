@@ -194,23 +194,28 @@ pub(super) struct Run {
 }
 impl Run {
     pub(super) fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
-        Self::start_args(plan, &[])
+        Self::start_in(&std::env::temp_dir(), plan)
+    }
+
+    pub(super) fn start_in(base: &Path, plan: HashMap<(Role, usize), Reply>) -> Self {
+        Self::construct(base, plan, None, &[])
     }
 
     pub(super) fn start_args(plan: HashMap<(Role, usize), Reply>, extra_args: &[&str]) -> Self {
-        Self::construct(plan, None, extra_args)
+        Self::construct(&std::env::temp_dir(), plan, None, extra_args)
     }
 
     fn start_with(plan: HashMap<(Role, usize), Reply>, brain_exe: Option<&Path>) -> Self {
-        Self::construct(plan, brain_exe, &[])
+        Self::construct(&std::env::temp_dir(), plan, brain_exe, &[])
     }
 
     fn construct(
+        base: &Path,
         plan: HashMap<(Role, usize), Reply>,
         brain_exe: Option<&Path>,
         extra_args: &[&str],
     ) -> Self {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = tempfile::tempdir_in(base).unwrap();
         let home = tmp.path().join("home");
         let code = tmp.path().join("code");
         let gd = tmp.path().join("gd");
