@@ -773,17 +773,24 @@ mod tests {
                 let argv_tmp = ws.path().join("argv.tmp");
                 let pid_path = ws.path().join("pid");
                 let exe = ws.path().join("child.sh");
-                std::fs::write(
-                    &exe,
-                    format!(
-                        "#!/bin/sh\necho $$ > '{}'\nprintf '%s\\n' \"$@\" > '{}'\nmv '{}' '{}'\n",
-                        pid_path.display(),
-                        argv_tmp.display(),
-                        argv_tmp.display(),
-                        argv_path.display()
-                    ),
-                )
-                .unwrap();
+                let script = format!(
+                    "#!/bin/sh\necho $$ > '{}'\nprintf '%s\\n' \"$@\" > '{}'\nmv '{}' '{}'\n",
+                    pid_path.display(),
+                    argv_tmp.display(),
+                    argv_tmp.display(),
+                    argv_path.display()
+                );
+                let status = std::process::Command::new("sh")
+                    .args([
+                        "-c",
+                        "printf \"%s\" \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                        "sh",
+                    ])
+                    .arg(&script)
+                    .arg(&exe)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "script creation failed: {status}");
                 std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
                 let group = crate::process::establish(None);
                 let ctx = TurnCtx {

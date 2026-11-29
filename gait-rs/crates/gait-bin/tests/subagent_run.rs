@@ -385,7 +385,10 @@ impl Drop for Run {
             libc::kill(-self.pid(), libc::SIGKILL);
         }
         let _ = self.child.wait();
-        sweep_run_processes(&self.gd, self._tmp.path());
+        let killed = sweep_run_processes(&self.gd, self._tmp.path());
+        pids.extend(killed);
+        pids.sort_unstable();
+        pids.dedup();
         let base = gait_cgroup_base();
         let mut dirs = Vec::new();
         if let Ok(entries) = fs::read_dir(&base) {
@@ -449,8 +452,9 @@ fn run_process_matches(pid: i32, gd: &Path, tmp: &Path) -> bool {
             .unwrap_or(false)
 }
 
-fn sweep_run_processes(gd: &Path, tmp: &Path) {
+fn sweep_run_processes(gd: &Path, tmp: &Path) -> Vec<i32> {
     let own_pid = std::process::id() as i32;
+    let mut killed = Vec::new();
     for pass in 0..20 {
         let mut found = false;
         for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -465,6 +469,7 @@ fn sweep_run_processes(gd: &Path, tmp: &Path) {
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
                 }
+                killed.push(pid);
             }
         }
         if !found || pass == 19 {
@@ -472,6 +477,9 @@ fn sweep_run_processes(gd: &Path, tmp: &Path) {
         }
         thread::sleep(Duration::from_millis(50));
     }
+    killed.sort_unstable();
+    killed.dedup();
+    killed
 }
 
 pub(super) fn alive(pid: i32) -> bool {

@@ -1637,19 +1637,18 @@ mod linux {
             let other_empty =
                 Path::new(&handle).with_file_name(format!("gait-1-0-detached-{own_pid}"));
             let peer_group = std::path::PathBuf::from(format!("{handle}-detached-{own_pid}"));
-            let _dirs = DirCleanup(vec![
-                own_empty.clone(),
-                earlier_empty.clone(),
-                other_empty.clone(),
-                peer_group.clone(),
-            ]);
+            let mut dirs = DirCleanup(Vec::new());
             std::fs::create_dir(&own_empty).expect("create owned empty group");
+            dirs.0.push(own_empty.clone());
             std::fs::create_dir(&earlier_empty).expect("create earlier empty group");
+            dirs.0.push(earlier_empty.clone());
             std::fs::create_dir(&other_empty).expect("create peer empty group");
+            dirs.0.push(other_empty.clone());
 
             let mut cmd = Command::new("sleep");
             cmd.arg("60");
             let (peer, _) = owner.spawn_detached(cmd).expect("spawn detached peer");
+            dirs.0.push(peer_group.clone());
             let mut cleanup = ChildCleanup(Some(peer));
             let started = Instant::now();
             drop(owner);
