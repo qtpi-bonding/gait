@@ -316,16 +316,25 @@ fn a_missing_gait_jsonc_still_runs_a_workflow_turn_and_a_run_on_defaults() {
 fn a_run_with_a_broken_gait_jsonc_is_refused_with_the_config_code() {
     let f = Fixture::new();
     fs::write(f.gd.join("gait.jsonc"), r#"{ "deny": ["shell:*"], }"#).unwrap();
-    assert_refused(
-        &f,
-        &f.command([
-            "--gait-dir",
-            f.gd.to_str().unwrap(),
-            "--auto-approve",
-            "--inference",
-            "fake",
-            "PARENT-PROMPT",
-        ]),
+    let output = f.command([
+        "--gait-dir",
+        f.gd.to_str().unwrap(),
+        "--auto-approve",
+        "--inference",
+        "fake",
+        "PARENT-PROMPT",
+    ]);
+    assert_eq!(output.code, 65, "output:\n{}", output.text);
+    assert!(
+        output.text.contains("gait.jsonc"),
+        "output:\n{}",
+        output.text
+    );
+    assert_eq!(
+        f.model.requests.lock().unwrap().len(),
+        0,
+        "output:\n{}",
+        output.text
     );
     fs::write(f.gd.join("gait.jsonc"), "{}").unwrap();
     let output = f.command([

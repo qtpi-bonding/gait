@@ -258,7 +258,7 @@ pub async fn cmd_run(
     // defaulting. CLI args layered on top still take precedence below.
     let loaded =
         gait_core::config::load_config_with(&gait_dir, gait_core::config::ConfigLoadPolicy::Strict)
-            .map_err(|e| CliError::invalid_input(format!("[gait] {e}")))?;
+            .map_err(|e| CliError::failed_with("[gait] error", e))?;
     let config = apply_cli_overrides(loaded, &args);
 
     // `--mode <name>` activates a mode overlay for this run by appending a
@@ -931,7 +931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unparseable_gait_jsonc_is_an_invalid_input_error() {
+    async fn unparseable_gait_jsonc_keeps_the_config_code() {
         let gait_dir = tempfile::TempDir::new().unwrap();
         std::fs::write(gait_dir.path().join("gait.jsonc"), "{ not json").unwrap();
         let err = cmd_run(
@@ -941,10 +941,9 @@ mod tests {
         )
         .await
         .expect_err("a broken gait.jsonc is an error");
-        assert!(matches!(
-            coded_error::downcast_ref::<CliError>(&err),
-            Some(CliError::InvalidInput(_))
-        ));
+        assert_eq!(coded_error::facts_anyhow(&err).code, "gait.config.invalid");
+        assert_eq!(coded_error::cli::exit_code_anyhow(&err), 65);
+        assert!(crate::cli::error::text(&err).contains("gait.jsonc"));
     }
 
     #[tokio::test]
