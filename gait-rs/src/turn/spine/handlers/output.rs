@@ -9,13 +9,15 @@ use crate::proto::gait::sandbox::v1::{ArchiveOutput, Feedback};
 
 use super::{error_feedback, feedback_result};
 
-fn error_with_process(
+fn error_with_feedback(
+    mut feedback: Feedback,
     message: &str,
     caller: crate::types::OutputPresentation,
-    process: Option<crate::proto::gait::sandbox::v1::ProcessRecordProto>,
 ) -> Feedback {
-    let mut feedback = error_feedback(message, caller);
-    feedback.process = process;
+    let error = error_feedback(message, caller);
+    feedback.result = error.result;
+    feedback.is_error = error.is_error;
+    feedback.final_content = None;
     feedback
 }
 
@@ -54,10 +56,10 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     feedback.result = feedback_result(model_value).result;
                     feedback
                 }
-                Err(error) => error_with_process(
+                Err(error) => error_with_feedback(
+                    feedback,
                     &format!("failed to archive tool output: {error}"),
                     caller,
-                    feedback.process.clone(),
                 ),
             }
         }
@@ -72,19 +74,19 @@ pub(in crate::turn::spine) fn finalize_feedback(
                         Ok(path) => match crate::tools::OutputCapture::create(path) {
                             Ok(capture) => capture,
                             Err(error) => {
-                                let result = error_with_process(
+                                let result = error_with_feedback(
+                                    feedback,
                                     &format!("failed to prepare tool output: {error}"),
                                     caller,
-                                    feedback.process.clone(),
                                 );
                                 return result;
                             }
                         },
                         Err(error) => {
-                            let result = error_with_process(
+                            let result = error_with_feedback(
+                                feedback,
                                 &format!("failed to prepare tool output: {error}"),
                                 caller,
-                                feedback.process.clone(),
                             );
                             return result;
                         }
@@ -100,9 +102,7 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     feedback.result = feedback_result(full_value).result;
                     feedback
                 }
-                Err(error) => {
-                    error_with_process(&error.to_string(), caller, feedback.process.clone())
-                }
+                Err(error) => error_with_feedback(feedback, &error.to_string(), caller),
             }
         }
     }
@@ -365,7 +365,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_failed_finalize_keeps_the_detached_process_record() {
+    fn a_failed_finalize_keeps_what_the_hand_reported() {
         for (presentation, expected_is_error) in [
             (crate::types::OutputPresentation::ModelPreview, None),
             (crate::types::OutputPresentation::CodemodeFull, Some(true)),
@@ -387,11 +387,32 @@ mod tests {
                 log_path: "/tmp/work/process.log".into(),
                 session: "s-detached".into(),
             };
+            let events = vec![Default::default()];
+            let denied = crate::proto::gait::log::v1::SandboxUnlockItem {
+                id: "denied".into(),
+                ..Default::default()
+            };
+            let sandbox_denied = crate::proto::gait::log::v1::SandboxDenied {
+                ..Default::default()
+            };
+            let whitelist_match_items =
+                vec![crate::proto::gait::log::v1::SandboxWhitelistMatchItem {
+                    tool_name: "shell".into(),
+                    dimension: "network".into(),
+                    pattern: "example.test".into(),
+                    resource: "example.test".into(),
+                }];
+            let final_content = Some("final content".into());
             let feedback = Feedback {
                 result: Some(
                     serde_json::from_value(serde_json::Value::String(original.into())).unwrap(),
                 ),
                 process: Some(process.clone()),
+                events: events.clone(),
+                denied: Some(denied.clone()),
+                sandbox_denied: Some(sandbox_denied.clone()),
+                whitelist_match_items: whitelist_match_items.clone(),
+                final_content: final_content.clone(),
                 ..Default::default()
             };
 
@@ -407,6 +428,11 @@ mod tests {
 
             assert_eq!(finalized.is_error, expected_is_error);
             assert_eq!(finalized.process, Some(process));
+            assert_eq!(finalized.events, events);
+            assert_eq!(finalized.denied, Some(denied));
+            assert_eq!(finalized.sandbox_denied, Some(sandbox_denied));
+            assert_eq!(finalized.whitelist_match_items, whitelist_match_items);
+            assert_eq!(finalized.final_content, None);
             let result = serde_json::to_value(finalized.result.unwrap()).unwrap();
             assert_ne!(result, serde_json::Value::String(original.into()));
         }
