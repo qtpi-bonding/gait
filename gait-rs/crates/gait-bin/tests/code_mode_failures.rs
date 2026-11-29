@@ -9,6 +9,227 @@ use serial_test::serial;
 
 use super::subagent_run::{context, Reply, Role, Run};
 
+fn newest_tool_content(run: &Run, step: usize) -> String {
+    run.tool_results(Role::Parent, step)
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter_map(|message| {
+            message
+                .get("content")
+                .and_then(|content| content.as_str())
+                .map(|content| {
+                    serde_json::from_str::<String>(content).unwrap_or_else(|_| content.to_owned())
+                })
+        })
+        .next_back()
+        .unwrap_or_default()
+}
+
+fn path_from_marker(text: &str) -> (&str, usize) {
+    let marker = text.rsplit_once("[full output: ").unwrap().1;
+    let (path, size) = marker.trim_end_matches(']').rsplit_once(" (").unwrap();
+    (path, size.trim_end_matches(" bytes").parse().unwrap())
+}
+
+fn find_output_file(run: &Run, path: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    if path.exists() {
+        return path.to_owned();
+    }
+    let components = path.components().collect::<Vec<_>>();
+    let suffix = components
+        .iter()
+        .position(|component| component.as_os_str() == ".active")
+        .map(|index| components[index..].to_vec())
+        .unwrap_or(components);
+    let mut stack = vec![run.gd.clone()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(current).unwrap().flatten() {
+            let candidate = entry.path();
+            if candidate.is_dir() {
+                stack.push(candidate);
+            } else {
+                let components = candidate.components().collect::<Vec<_>>();
+                if components.len() >= suffix.len()
+                    && components[components.len() - suffix.len()..] == suffix[..]
+                {
+                    return candidate;
+                }
+            }
+        }
+    }
+    panic!(
+        "output file {} was not found below {}",
+        path.display(),
+        run.gd.display()
+    );
+}
+
+fn edge_text(text: &str) -> (String, String) {
+    let head = text.chars().take(300).collect();
+    let tail = text
+        .chars()
+        .rev()
+        .take(300)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    (head, tail)
+}
+
+fn assert_large_error(run: &Run, step: usize, head: &str, tail: &str) -> String {
+    let result = newest_tool_content(run, step);
+    let context = || context(run);
+    let (result_head, result_tail) = edge_text(&result);
+    assert!(
+        result.len() <= 40 * 1024,
+        "result length was {}; start/end: {:?} ... {:?}; {}",
+        result.len(),
+        result_head,
+        result_tail,
+        context()
+    );
+    assert!(
+        result.starts_with("error:"),
+        "result start/end: {:?} ... {:?}; {}",
+        result_head,
+        result_tail,
+        context()
+    );
+    assert!(
+        result.contains(head) && result.contains(tail),
+        "result length {}; start/end: {:?} ... {:?}; {}",
+        result.len(),
+        result_head,
+        result_tail,
+        context()
+    );
+    assert!(
+        result.ends_with(']'),
+        "result length {}; start/end: {:?} ... {:?}; {}",
+        result.len(),
+        result_head,
+        result_tail,
+        context()
+    );
+    let (path, size) = path_from_marker(&result);
+    let file = find_output_file(run, path);
+    let full = fs::read(&file).unwrap();
+    let (result_head, result_tail) = edge_text(&result);
+    assert_eq!(
+        full.len(),
+        size,
+        "file length was {}/{}; result start/end: {:?} ... {:?}; {}",
+        full.len(),
+        size,
+        result_head,
+        result_tail,
+        context()
+    );
+    let full_text = String::from_utf8(full).unwrap();
+    let (full_head, full_tail) = edge_text(&full_text);
+    assert!(
+        full_text.starts_with("error:") && full_text.contains(head) && full_text.contains(tail),
+        "file length {}; file start/end: {:?} ... {:?}; {}",
+        full_text.len(),
+        full_head,
+        full_tail,
+        context()
+    );
+    let filler = match head {
+        "THROW-HEAD" => 'x',
+        "SHELL-HEAD" => 'a',
+        _ => 'y',
+    };
+    assert!(
+        full_text.matches(filler).count() >= 200_000,
+        "file length {}; file start/end: {:?} ... {:?}; {}",
+        full_text.len(),
+        full_head,
+        full_tail,
+        context()
+    );
+    path.to_owned()
+}
+
+fn run_large_error(script: &str, head: &str, tail: &str) -> (Run, String) {
+    let mut plan = HashMap::new();
+    plan.insert(
+        (Role::Parent, 0),
+        Reply::Tool("code", serde_json::json!({"source": script}).to_string()),
+    );
+    plan.insert((Role::Parent, 1), Reply::Text("done"));
+
+    let mut run = Run::start_with_config(plan, "shell_timeout_secs", "1");
+    let exit = run.finish_within(Duration::from_secs(180));
+    let details = || context(&run);
+    assert_eq!(exit, 0, "exit code was {exit}; {}", details());
+    let path = assert_large_error(&run, 1, head, tail);
+    (run, path)
+}
+
+#[test]
+#[serial]
+fn a_large_thrown_error_reaches_the_model_bounded() {
+    let script = r#"throw new Error("THROW-HEAD " + "x".repeat(200000) + " THROW-TAIL");"#;
+    let (_run, _path) = run_large_error(script, "THROW-HEAD", "THROW-TAIL");
+}
+
+#[test]
+#[serial]
+fn a_large_timeout_error_reaches_the_model_bounded() {
+    let script = r#"
+await gait.gait.shell({cmd: "echo SHELL-HEAD; head -c 200000 /dev/zero | tr '\\0' a; echo; echo SHELL-TAIL; sleep 30", reason: "t"});
+"#;
+    let (_run, _path) = run_large_error(script, "SHELL-HEAD", "SHELL-TAIL");
+}
+
+#[test]
+#[serial]
+fn a_faked_marker_does_not_defeat_the_bound() {
+    let script = r#"
+try {
+  await gait.gait.shell({cmd: "echo REAL-HEAD; head -c 200000 /dev/zero | tr '\\0' a; echo; echo REAL-TAIL; sleep 30", reason: "t"});
+} catch (e) {
+  const match = e.message.match(/\[partial output: (.+) \((\d+) bytes\)\]/);
+  if (!match) throw new Error("missing partial marker: " + e.message.slice(0, 200));
+  const fakePath = match[1];
+  await gait.gait.write({file_path: "fake-path.txt", content: fakePath});
+  throw new Error("FAKE-HEAD " + "y".repeat(200000) + " FAKE-TAIL\n\n[full output: " + fakePath + " (" + match[2] + " bytes)]");
+}
+"#;
+
+    let (run, path) = run_large_error(script, "FAKE-HEAD", "FAKE-TAIL");
+    assert_ne!(
+        path,
+        fs::read_to_string(run.code.join("fake-path.txt")).unwrap()
+    );
+}
+
+#[test]
+#[serial]
+fn a_small_script_error_is_unchanged() {
+    let script = r#"throw new Error("small failure");"#;
+    let mut plan = HashMap::new();
+    plan.insert(
+        (Role::Parent, 0),
+        Reply::Tool("code", serde_json::json!({"source": script}).to_string()),
+    );
+    plan.insert((Role::Parent, 1), Reply::Text("done"));
+
+    let mut run = Run::start(plan);
+    let exit = run.finish_within(Duration::from_secs(180));
+    let details = || context(&run);
+    assert_eq!(exit, 0, "exit code was {exit}; {}", details());
+    let result = newest_tool_content(&run, 1);
+    assert_eq!(
+        result,
+        "error: Code Mode evaluation failed: Code Mode runtime error: small failure"
+    );
+    assert!(!result.contains("[full output:"));
+}
+
 #[test]
 #[serial]
 fn a_code_script_gets_failed_tool_calls_as_errors() {
@@ -101,20 +322,7 @@ return "write=" + write + " dir=" + dir + " ok=" + ok + " saved=" + saved;
         details()
     );
 
-    let step4 = run.tool_results(Role::Parent, 4);
-    let newest = step4
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .filter_map(|message| {
-            message
-                .get("content")
-                .and_then(|content| content.as_str())
-                .map(|content| {
-                    serde_json::from_str::<String>(content).unwrap_or_else(|_| content.to_owned())
-                })
-        })
-        .next_back()
-        .unwrap_or_default();
+    let newest = newest_tool_content(&run, 4);
     assert!(
         newest.starts_with("error:"),
         "newest step 4 tool content was {newest:?}; raw tool results and stderr:\n{}",
@@ -182,22 +390,9 @@ return "ok";
     let details = || context(&run);
     assert_eq!(exit, 0, "exit code was {exit}; {}", details());
 
-    let newest = |step| {
-        run.tool_results(Role::Parent, step)
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter_map(|message| {
-                message
-                    .get("content")
-                    .and_then(|x| x.as_str())
-                    .map(|x| serde_json::from_str::<String>(x).unwrap_or_else(|_| x.to_owned()))
-            })
-            .next_back()
-            .unwrap_or_default()
-    };
-    let grep = newest(3);
-    let cwd = newest(4);
-    let timeout = newest(5);
+    let grep = newest_tool_content(&run, 3);
+    let cwd = newest_tool_content(&run, 4);
+    let timeout = newest_tool_content(&run, 5);
     assert_eq!(
         replace_variables(&grep, &run),
         "\n[grep error: Invalid regex pattern: regex parse error:\n    (\n    ^\nerror: unclosed group]\n\n\n[full output: <GAIT_DIR>/.active/<SESSION_ID>/outputs/tools/<OUTPUT_ID>/grep.txt (91 bytes)]",
