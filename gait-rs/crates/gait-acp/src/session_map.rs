@@ -16,6 +16,7 @@ pub fn discover_gait_dir_for_cwd(cwd: &Path) -> anyhow::Result<PathBuf> {
 /// taken on completion/cancel, the join handle drained at connection teardown).
 #[derive(Default)]
 pub struct SessionEntry {
+    pub closing: bool,
     pub gait_dir: PathBuf,
     pub codebase: PathBuf,
     pub cascade: Option<gait_core::embed::CascadeKillHandle>,
@@ -69,6 +70,7 @@ impl SessionMap {
         self.0.lock().unwrap().insert(
             session_id,
             SessionEntry {
+                closing: false,
                 gait_dir,
                 codebase,
                 cascade: None,
@@ -97,6 +99,7 @@ impl SessionMap {
             sessions.insert(
                 session_id,
                 SessionEntry {
+                    closing: false,
                     gait_dir,
                     codebase,
                     cascade: None,
@@ -116,6 +119,9 @@ impl SessionMap {
                 "session is already attached to another workspace: {session_id}"
             ));
         }
+        if entry.closing {
+            return Err(format!("session is closing: {session_id}"));
+        }
         if entry.join.as_ref().is_some_and(|join| !join.is_finished()) {
             return Err(format!(
                 "session already has an in-flight turn: {session_id}"
@@ -131,6 +137,14 @@ impl SessionMap {
             .unwrap()
             .get(session_id)
             .map(|e| (e.gait_dir.clone(), e.codebase.clone()))
+    }
+
+    pub fn is_closing(&self, session_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|e| e.closing)
     }
 
     pub fn set_cascade(&self, session_id: &str, handle: gait_core::embed::CascadeKillHandle) {
@@ -347,6 +361,7 @@ impl SessionMap {
             .lock()
             .unwrap()
             .values()
+            .filter(|e| !e.closing)
             .map(|e| e.gait_dir.clone())
             .collect();
         dirs.sort();
@@ -371,31 +386,61 @@ impl SessionMap {
         Some(entry.gait_dir)
     }
 
-    /// Remove a session immediately, completing the old blocking removal
-    /// semantics on a helper thread before running `then`.
-    pub fn remove_then(&self, session_id: &str, then: impl FnOnce() + Send + 'static) {
-        let Some(entry) = self.0.lock().unwrap().remove(session_id) else {
-            then();
-            return;
+    /// Stop a session, run `work`, and deliver its result. A deferred close
+    /// remains visible (and marked closing) until all turn teardown is done.
+    pub fn remove_then<R: Send + 'static>(
+        &self,
+        session_id: &str,
+        work: impl FnOnce() -> R + Send + 'static,
+        reply: impl FnOnce(R) + Send + 'static,
+    ) {
+        let (entry, deferred) = {
+            let mut sessions = self.0.lock().unwrap();
+            let Some(entry) = sessions.get_mut(session_id) else {
+                drop(sessions);
+                reply(work());
+                return;
+            };
+            let finished = entry
+                .join
+                .as_ref()
+                .is_none_or(std::thread::JoinHandle::is_finished);
+            if entry.cascade.is_none() && finished {
+                let entry = sessions.remove(session_id).unwrap();
+                (entry, false)
+            } else {
+                entry.closing = true;
+                (
+                    SessionEntry {
+                        gait_dir: entry.gait_dir.clone(),
+                        codebase: entry.codebase.clone(),
+                        cascade: entry.cascade.clone(),
+                        cancel: entry.cancel.clone(),
+                        cancel_cause: entry.cancel_cause.clone(),
+                        join: entry.join.take(),
+                        turn_settled: entry.turn_settled,
+                        prompt_span: entry.prompt_span.clone(),
+                        seen_idempotency_keys: entry.seen_idempotency_keys.clone(),
+                        closing: true,
+                    },
+                    true,
+                )
+            }
         };
-        // Neither removal path may skip the cascade stop, or a hung brain would
-        // survive until its own deadline.
         entry.cancel.cancel();
         let stop = entry
             .cascade
             .and_then(|cascade| cascade.kill_in_background());
         let turn = entry.join;
-        if stop.is_none()
-            && turn
-                .as_ref()
-                .is_none_or(std::thread::JoinHandle::is_finished)
-        {
+        if !deferred {
             if let Some(turn) = turn {
                 join_thread(turn);
             }
-            then();
+            reply(work());
             return;
         }
+        let map = self.clone();
+        let sid = session_id.to_owned();
         let handle = std::thread::spawn(move || {
             if let Some(stop) = stop {
                 join_thread(stop);
@@ -403,7 +448,9 @@ impl SessionMap {
             if let Some(turn) = turn {
                 join_thread(turn);
             }
-            then();
+            let result = work();
+            map.0.lock().unwrap().remove(&sid);
+            reply(result);
         });
         self.track(Some(handle));
     }
@@ -439,7 +486,7 @@ mod tests {
         let map = SessionMap::new();
         map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
         let (done_tx, done_rx) = mpsc::channel();
-        map.remove_then("session", move || done_tx.send(()).unwrap());
+        map.remove_then("session", || (), move |_| done_tx.send(()).unwrap());
         assert!(done_rx.try_recv().is_ok());
     }
 
@@ -451,11 +498,14 @@ mod tests {
         let turn = std::thread::spawn(move || release_rx.recv().unwrap());
         map.set_turn_thread("session", turn);
         let (done_tx, done_rx) = mpsc::channel();
-        map.remove_then("session", move || done_tx.send(()).unwrap());
+        map.remove_then("session", || (), move |_| done_tx.send(()).unwrap());
         assert!(done_rx.try_recv().is_err());
+        assert!(map.is_closing("session"));
+        assert!(map.resolve("session").is_some());
         release_tx.send(()).unwrap();
         map.drain();
         assert!(done_rx.try_recv().is_ok());
+        assert!(map.resolve("session").is_none());
     }
 
     #[test]

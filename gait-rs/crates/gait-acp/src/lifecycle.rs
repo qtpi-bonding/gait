@@ -126,6 +126,12 @@ pub fn load_session(
         Ok(dir) => dir,
         Err(e) => return responder.respond_with_error(error::acp_error(&e, error::LOAD_SESSION)),
     };
+    if map.is_closing(&sid) {
+        return responder.respond_with_error(error::acp_error(
+            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            error::LOAD_SESSION,
+        ));
+    }
     let events = match gait_state::session::log::read_events(&gait_state::session::live::log_path(
         &gait_dir, &sid,
     )) {
@@ -180,6 +186,12 @@ pub fn resume_session(
         Ok(dir) => dir,
         Err(e) => return responder.respond_with_error(error::acp_error(&e, error::RESUME_SESSION)),
     };
+    if map.is_closing(&sid) {
+        return responder.respond_with_error(error::acp_error(
+            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            error::RESUME_SESSION,
+        ));
+    }
     let events = match gait_state::session::log::read_events(&gait_state::session::live::log_path(
         &gait_dir, &sid,
     )) {
@@ -241,6 +253,9 @@ pub fn list_sessions(
             continue;
         };
         for row in ps.rows {
+            if map.is_closing(&row.session_id) {
+                continue;
+            }
             let meta = gait_state::session::read_session_meta(&gd, &row.session_id);
             let Some(cwd) = meta.ok().and_then(|m| m.codebase_path) else {
                 continue;
@@ -270,46 +285,49 @@ pub fn close_session(
             error::CLOSE_SESSION,
         ));
     };
+    if map.is_closing(&sid) {
+        return responder.respond_with_error(error::acp_error(
+            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            error::CLOSE_SESSION,
+        ));
+    }
 
     let span = tracing::Span::current();
     let callback_sid = sid.clone();
-    map.remove_then(&sid, move || {
-        // The removal work runs only after the turn has ended.
-        span.in_scope(|| {
-            if let Err(error) = finish_close(&gait_dir, &callback_sid, responder) {
+    map.remove_then(
+        &sid,
+        move || span.in_scope(|| finish_close(&gait_dir, &callback_sid)),
+        move |result| {
+            let result = match result {
+                Ok(()) => responder.respond(CloseSessionResponse::new()),
+                Err(error) => {
+                    responder.respond_with_error(error::acp_error(&error, error::CLOSE_SESSION))
+                }
+            };
+            if let Err(error) = result {
                 tracing::debug!(?error, "failed to send close response");
             }
-        });
-    });
+        },
+    );
     Ok(())
 }
 
-fn finish_close(
-    gait_dir: &Path,
-    sid: &str,
-    responder: Responder<CloseSessionResponse>,
-) -> Result<(), agent_client_protocol::Error> {
-    let plan = match plan_for_one(gait_dir, sid, BulkVerb::Persist) {
-        Ok(p) => p,
-        Err(e) => return responder.respond_with_error(error::acp_error(&e, error::CLOSE_SESSION)),
-    };
+fn finish_close(gait_dir: &Path, sid: &str) -> anyhow::Result<()> {
+    let plan = plan_for_one(gait_dir, sid, BulkVerb::Persist)?;
     let plan = match plan {
         Ok(plan) => plan,
         Err(why) => {
-            return responder.respond_with_error(error::acp_error(
-                &coded_error::into_anyhow(PromptError::CannotClose {
-                    sid: sid.to_string(),
-                    why,
-                }),
-                error::CLOSE_SESSION,
-            ));
+            return Err(coded_error::into_anyhow(PromptError::CannotClose {
+                sid: sid.to_string(),
+                why,
+            }));
         }
     };
     match gait_ops::session::bulk_act(
         gait_dir, &plan, /* confirmed */ true, /* force */ true,
     ) {
-        Ok(_) => responder.respond(CloseSessionResponse::new()),
-        Err(e) => responder.respond_with_error(error::acp_error(&e, error::CLOSE_SESSION)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -327,39 +345,42 @@ pub fn delete_session(
             error::DELETE_SESSION,
         ));
     };
+    if map.is_closing(&sid) {
+        return responder.respond_with_error(error::acp_error(
+            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            error::DELETE_SESSION,
+        ));
+    }
 
     let span = tracing::Span::current();
     let callback_sid = sid.clone();
-    map.remove_then(&sid, move || {
-        // The removal work runs only after the turn has ended.
-        span.in_scope(|| {
-            if let Err(error) = finish_delete(&gait_dir, &callback_sid, responder) {
+    map.remove_then(
+        &sid,
+        move || span.in_scope(|| finish_delete(&gait_dir, &callback_sid)),
+        move |result| {
+            let result = match result {
+                Ok(()) => responder.respond(DeleteSessionResponse::new()),
+                Err(error) => {
+                    responder.respond_with_error(error::acp_error(&error, error::DELETE_SESSION))
+                }
+            };
+            if let Err(error) = result {
                 tracing::debug!(?error, "failed to send delete response");
             }
-        });
-    });
+        },
+    );
     Ok(())
 }
 
-fn finish_delete(
-    gait_dir: &Path,
-    sid: &str,
-    responder: Responder<DeleteSessionResponse>,
-) -> Result<(), agent_client_protocol::Error> {
-    let plan = match plan_for_one(gait_dir, sid, BulkVerb::Discard) {
-        Ok(p) => p,
-        Err(e) => return responder.respond_with_error(error::acp_error(&e, error::DELETE_SESSION)),
-    };
+fn finish_delete(gait_dir: &Path, sid: &str) -> anyhow::Result<()> {
+    let plan = plan_for_one(gait_dir, sid, BulkVerb::Discard)?;
     let plan = match plan {
         Ok(plan) => plan,
         Err(why) => {
-            return responder.respond_with_error(error::acp_error(
-                &coded_error::into_anyhow(PromptError::CannotDelete {
-                    sid: sid.to_string(),
-                    why,
-                }),
-                error::DELETE_SESSION,
-            ));
+            return Err(coded_error::into_anyhow(PromptError::CannotDelete {
+                sid: sid.to_string(),
+                why,
+            }));
         }
     };
     // Single-session discard (this is `session/delete` for one session,
@@ -368,8 +389,8 @@ fn finish_delete(
     match gait_ops::session::bulk_act(
         gait_dir, &plan, /* confirmed */ true, /* force */ true,
     ) {
-        Ok(_) => responder.respond(DeleteSessionResponse::new()),
-        Err(e) => responder.respond_with_error(error::acp_error(&e, error::DELETE_SESSION)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

@@ -1,9 +1,10 @@
 //! Phase 4 integration tests: session/cancel in both turn phases resolves the
 //! in-flight prompt with StopReason::Cancelled.
 use agent_client_protocol::schema::v1::{
-    CancelNotification, DeleteSessionRequest, ListSessionsRequest, NewSessionRequest,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, StopReason,
+    CancelNotification, CloseSessionRequest, DeleteSessionRequest, ListSessionsRequest,
+    LoadSessionRequest, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    ResumeSessionRequest, SelectedPermissionOutcome, SessionId, SetSessionModeRequest, StopReason,
 };
 use agent_client_protocol::{Client, ConnectTo, Responder};
 use gait_acp::session_map::SessionMap;
@@ -165,6 +166,135 @@ async fn a_delete_during_a_turn_does_not_hold_the_dispatch_loop() {
         result.4
     );
     assert!(!result.3.sessions.iter().any(|s| s.session_id == result.0));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_session_being_deleted_rejects_other_requests() {
+    let (_t, gait_dir, repo) = workspace();
+    write_frames(
+        &gait_dir,
+        0,
+        &[forward_event(gait_core::proto::events::assistant_text(
+            "working".into(),
+        ))],
+    );
+    std::fs::write(gait_dir.join("mock_hang_ms"), "60000").unwrap();
+    let (channel, server) = gait_acp::build_agent(SessionMap::new()).into_channel_and_future();
+    tokio::spawn(server);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        Client.builder().connect_with(channel, async |cx| {
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            let prompt = cx.send_request(PromptRequest::new(sid.clone(), vec!["run".into()]));
+            wait_for_file(&gait_dir.join("mock_pid")).await;
+
+            let delete = cx.send_request(DeleteSessionRequest::new(sid.clone()));
+            let load = cx.send_request(LoadSessionRequest::new(sid.clone(), repo.clone()));
+            let resume = cx.send_request(ResumeSessionRequest::new(sid.clone(), repo.clone()));
+            let queued_prompt =
+                cx.send_request(PromptRequest::new(sid.clone(), vec!["again".into()]));
+            let mode = cx.send_request(SetSessionModeRequest::new(sid.clone(), "default"));
+            let close = cx.send_request(CloseSessionRequest::new(sid.clone()));
+            let second_delete = cx.send_request(DeleteSessionRequest::new(sid.clone()));
+            let list = cx.send_request(ListSessionsRequest::new().cwd(Some(repo.clone())));
+
+            let delete = delete.block_task().await;
+            let load = load.block_task().await;
+            let resume = resume.block_task().await;
+            let queued_prompt = queued_prompt.block_task().await;
+            let mode = mode.block_task().await;
+            let close = close.block_task().await;
+            let second_delete = second_delete.block_task().await;
+            let list = list.block_task().await?;
+            assert!(delete.is_ok(), "first delete response should be Ok");
+            macro_rules! assert_closing {
+                ($response:expr) => {{
+                    let error = $response.expect_err("request should be rejected while closing");
+                    let code = error
+                        .data
+                        .as_ref()
+                        .and_then(|data| data.get("code"))
+                        .and_then(|code| code.as_str())
+                        .expect("closing error should contain a string code");
+                    assert!(
+                        code.ends_with("session_closing"),
+                        "unexpected error code: {code}"
+                    );
+                }};
+            }
+            assert_closing!(load);
+            assert_closing!(resume);
+            assert_closing!(queued_prompt);
+            assert_closing!(mode);
+            assert_closing!(close);
+            assert_closing!(second_delete);
+            assert!(
+                !list
+                    .sessions
+                    .iter()
+                    .any(|session| session.session_id == sid)
+            );
+            drop(prompt);
+            Ok(())
+        }),
+    )
+    .await
+    .expect("client run timed out")
+    .expect("connection stays alive");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_session_being_closed_rejects_a_load() {
+    let (_t, gait_dir, repo) = workspace();
+    write_frames(
+        &gait_dir,
+        0,
+        &[forward_event(gait_core::proto::events::assistant_text(
+            "working".into(),
+        ))],
+    );
+    std::fs::write(gait_dir.join("mock_hang_ms"), "60000").unwrap();
+    let (channel, server) = gait_acp::build_agent(SessionMap::new()).into_channel_and_future();
+    tokio::spawn(server);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        Client.builder().connect_with(channel, async |cx| {
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            let prompt = cx.send_request(PromptRequest::new(sid.clone(), vec!["run".into()]));
+            wait_for_file(&gait_dir.join("mock_pid")).await;
+            let close = cx.send_request(CloseSessionRequest::new(sid.clone()));
+            let load = cx.send_request(LoadSessionRequest::new(sid.clone(), repo.clone()));
+            let close = close.block_task().await;
+            let load = load.block_task().await;
+            assert!(close.is_ok(), "close response should be Ok");
+            let error = load.expect_err("load should be rejected while closing");
+            let code = error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("code"))
+                .and_then(|code| code.as_str())
+                .expect("closing error should contain a string code");
+            assert!(
+                code.ends_with("session_closing"),
+                "unexpected error code: {code}"
+            );
+            drop(prompt);
+            Ok(())
+        }),
+    )
+    .await
+    .expect("client run timed out")
+    .expect("connection stays alive");
 }
 
 #[cfg(target_os = "linux")]

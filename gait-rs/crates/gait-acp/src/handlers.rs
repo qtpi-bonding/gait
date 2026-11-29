@@ -266,6 +266,9 @@ pub fn build_agent_with_attestation(
                         let Some((gait_dir, codebase)) = map.resolve(&sid) else {
                             return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())), error::PROMPT));
                         };
+                        if map.is_closing(&sid) {
+                            return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())), error::PROMPT));
+                        }
                         let span = tracing::info_span!("acp.prompt", acp_session_id = %sid);
                         concord_telemetry::carrier::extract_required(
                             "gait.acp.prompt",
@@ -621,6 +624,9 @@ pub fn build_agent_with_attestation(
                         let Some((gait_dir, _codebase)) = map.resolve(&sid) else {
                             return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())), error::SET_SESSION_MODE));
                         };
+                        if map.is_closing(&sid) {
+                            return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())), error::SET_SESSION_MODE));
+                        }
                         let mode_id = req.mode_id.clone();
                         let log_path = gait_core::session::live::log_path(&gait_dir, &sid);
                         match gait_core::modes::activate_mode(

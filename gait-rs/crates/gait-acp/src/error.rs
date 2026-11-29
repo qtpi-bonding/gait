@@ -80,6 +80,9 @@ pub enum PromptError {
     #[error("session already has an in-flight turn: {0}")]
     #[coded(code = "session_busy", class = Transient)]
     SessionBusy(String),
+    #[error("session is closing: {0}")]
+    #[coded(code = "session_closing", class = Transient)]
+    SessionClosing(String),
     #[error("cannot close {sid}: {why}")]
     #[coded(code = "cannot_close", class = Logical)]
     CannotClose { sid: String, why: String },
@@ -230,7 +233,7 @@ mod tests {
     #[test]
     fn prompt_error_codes_are_unique() {
         coded_error::check_codes("gait.acp.prompt.", &[PromptError::ALL_CODES]).unwrap();
-        assert_eq!(PromptError::ALL_CODES.len(), 29);
+        assert_eq!(PromptError::ALL_CODES.len(), 30);
     }
 
     #[test]
