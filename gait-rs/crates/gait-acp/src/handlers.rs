@@ -499,7 +499,8 @@ pub fn build_agent_with_attestation(
                                     gait_dir.clone(),
                                     cancel,
                                     provenance,
-                                ),
+                                )
+                                .with_durable_flag(batch_durable.clone()),
                                 TurnInput::Resume => AcpTurnSource::new_resume(
                                     cx,
                                     session_id,
@@ -513,7 +514,8 @@ pub fn build_agent_with_attestation(
                                     session_id,
                                     gait_dir.clone(),
                                     cancel,
-                                ),
+                                )
+                                .with_durable_flag(batch_durable.clone()),
                             }
                             .with_cause_slot(cause_slot)
                             .with_result_gate(result_gate);

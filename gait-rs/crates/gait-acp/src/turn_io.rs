@@ -360,6 +360,21 @@ impl AcpTurnSource {
         self
     }
 
+    /// Mark input durable before running its existing durability hook.
+    pub fn with_durable_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        if let Some(TurnStart::Input { on_durable, .. }) = self.first.as_mut() {
+            let previous = on_durable.take();
+            *on_durable = Some(Box::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                match previous {
+                    Some(hook) => hook(),
+                    None => Ok(()),
+                }
+            }));
+        }
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         text: String,
