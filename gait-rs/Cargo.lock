@@ -2156,6 +2156,7 @@ version = "0.1.0"
 dependencies = [
  "gait-core",
  "libc",
+ "pbjson-types",
  "prost 0.13.5",
 ]
 

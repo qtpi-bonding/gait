@@ -38,6 +38,37 @@ use super::state::{TurnEnv, TurnState};
 use super::{validate_against_schema, ClarifyArg, InformArg};
 use crate::permissions::find_matched_deny_pattern;
 
+const CANCELLED_TOOL_OUTPUT: &str = "[Cancelled] not run: the run is stopping";
+
+fn cancelled_tool_result(
+    tc: &ToolCall,
+    emitter: &crate::proto::Recorder,
+) -> anyhow::Result<super::exec::ToolExecResult> {
+    let output = CANCELLED_TOOL_OUTPUT.to_string();
+    emitter.record(events::tool_call(
+        tc.tool_call_id.clone(),
+        tc.tool_name.clone(),
+        &tc.args,
+    ))?;
+    let result_event = emitter.record(events::tool_result(
+        tc.tool_call_id.clone(),
+        output.clone(),
+        None,
+        None,
+    ))?;
+    Ok(super::exec::ToolExecResult {
+        part: AssistantPart::ToolCall(tc.clone()),
+        result: ToolResult {
+            kind: ToolResultKind::ToolResult,
+            tool_call_id: tc.tool_call_id.clone(),
+            result: serde_json::Value::String(output),
+        },
+        log_event_id: result_event.id,
+        full_output: None,
+        denied: None,
+    })
+}
+
 /// Injectable boundary around the external classifier. Tests use a fake;
 /// production resolves the named inference profile here, at the turn layer.
 // the must_use comes from the async_trait expansion
@@ -338,31 +369,37 @@ pub(crate) async fn run_tools(
             allowed.iter().partition(|(_, tc)| is_parallel_eligible(tc));
 
         // Parallel batch — pre_tool hook may block individual items before join_all
+        let tools = &state.tools;
+        let prefixes = &tool_approval_prefixes;
         let par_raw = futures_util::future::join_all(parallel_items.iter().map(|(_, tc)| {
-            let pre_tool_ctx = HookContext {
-                event: "pre_tool".to_string(),
-                session_id: env.session_id.to_string(),
-                gait_dir: env.gait_dir.to_path_buf(),
-                codebase: env.codebase_path.to_path_buf(),
-                system_prompt: env.system_prompt.to_string(),
-                step_index,
-                tool_name: tc.tool_name.clone(),
-                tool_call_id: tc.tool_call_id.clone(),
-                tool_args: tc.args.clone(),
-                ..Default::default()
-            };
-            let block_reason = env.hooks.iter().find_map(|h| {
-                if let HookAction::Block { reason } = h.pre_tool(&pre_tool_ctx, env.emitter) {
-                    Some(reason)
-                } else {
-                    None
-                }
-            });
-            let prefix = tool_approval_prefixes.get(&tc.tool_call_id).cloned();
             let tc = *tc;
-            let tools = &state.tools;
+            let prefix = prefixes.get(&tc.tool_call_id).cloned();
             async move {
-                if let Some(reason) = block_reason {
+                if env.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                    return cancelled_tool_result(tc, env.emitter).map(|exec| (exec, true));
+                }
+                let pre_tool_ctx = HookContext {
+                    event: "pre_tool".to_string(),
+                    session_id: env.session_id.to_string(),
+                    gait_dir: env.gait_dir.to_path_buf(),
+                    codebase: env.codebase_path.to_path_buf(),
+                    system_prompt: env.system_prompt.to_string(),
+                    step_index,
+                    tool_name: tc.tool_name.clone(),
+                    tool_call_id: tc.tool_call_id.clone(),
+                    tool_args: tc.args.clone(),
+                    ..Default::default()
+                };
+                let block_reason = env.hooks.iter().find_map(|h| {
+                    if let HookAction::Block { reason } = h.pre_tool(&pre_tool_ctx, env.emitter) {
+                        Some(reason)
+                    } else {
+                        None
+                    }
+                });
+                if env.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                    cancelled_tool_result(tc, env.emitter).map(|exec| (exec, true))
+                } else if let Some(reason) = block_reason {
                     Err(anyhow::anyhow!("[Blocked by hook] {}", reason))
                 } else {
                     execute_tool_call(
@@ -377,6 +414,7 @@ pub(crate) async fn run_tools(
                         env.relay,
                     )
                     .await
+                    .map(|exec| (exec, false))
                 }
             }
         }))
@@ -387,11 +425,11 @@ pub(crate) async fn run_tools(
             vec![None; step_tool_calls.len()];
 
         for ((i, tc), raw) in parallel_items.iter().zip(par_raw) {
-            let mut exec = match raw {
+            let (mut exec, not_run) = match raw {
                 Ok(exec) => exec,
-                Err(error) => error_tool_result(tc, error, env.emitter)?,
+                Err(error) => (error_tool_result(tc, error, env.emitter)?, false),
             };
-            {
+            if !not_run {
                 let raw_result = exec.result.result.as_str().unwrap_or("").to_string();
                 let post_tool_ctx = HookContext {
                     event: "post_tool".to_string(),
@@ -429,6 +467,11 @@ pub(crate) async fn run_tools(
         }
 
         for (i, tc) in &serial_items {
+            if env.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                let exec = cancelled_tool_result(tc, env.emitter)?;
+                all_results[*i] = Some((exec.part, exec.result));
+                continue;
+            }
             // pre_tool hook — first block wins
             let serial_pre_tool_ctx = HookContext {
                 event: "pre_tool".to_string(),
@@ -474,6 +517,12 @@ pub(crate) async fn run_tools(
                         result: serde_json::Value::String(output),
                     },
                 ));
+                continue;
+            }
+
+            if env.cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+                let exec = cancelled_tool_result(tc, env.emitter)?;
+                all_results[*i] = Some((exec.part, exec.result));
                 continue;
             }
 
@@ -1501,6 +1550,109 @@ mod classify_gate_tests {
             has_plain_denial_text,
             "the model-facing deny text must be the plain, unbracketed \"permission denied\" string"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_starts_no_tool() {
+        let fx = fixture();
+        let fake = FakeClassifier::approving();
+        let mut env = env_from(&fx, None, &fake);
+        env.auto = true;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        env.cancel = Some(&cancel);
+        let mut state = bare_state();
+        let persist = unsealed(&fx);
+        run_tools(
+            &env,
+            &mut state,
+            &persist,
+            0,
+            String::new(),
+            vec![gate_tool_call()],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let events = fx.emitter.take_buffer();
+        assert!(events.iter().any(|event| {
+            matches!(&event.body, Some(crate::proto::gait::log::v1::event::Body::Payload(payload))
+                if matches!(&payload.kind, Some(crate::proto::gait::log::v1::payload::Kind::ToolResult(result))
+                    if result.output.contains("[Cancelled] not run")))
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_starts_no_parallel_tool() {
+        let fx = fixture();
+        let fake = FakeClassifier::approving();
+        let mut env = env_from(&fx, None, &fake);
+        env.auto = true;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        env.cancel = Some(&cancel);
+        let mut state = bare_state();
+        let executions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = executions.clone();
+        struct ParallelTool {
+            counter: Arc<std::sync::atomic::AtomicUsize>,
+            parameters: serde_json::Value,
+        }
+        #[async_trait::async_trait]
+        impl crate::types::Tool for ParallelTool {
+            fn name(&self) -> &str {
+                "parallel_tool"
+            }
+            fn description(&self) -> &str {
+                "a parallel test tool"
+            }
+            fn parameters(&self) -> &serde_json::Value {
+                &self.parameters
+            }
+            async fn execute(
+                &self,
+                _args: serde_json::Value,
+                _rec: &dyn crate::types::Rec,
+            ) -> Result<serde_json::Value, crate::types::ToolError> {
+                self.counter
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::Value::String("ok".into()))
+            }
+            fn execution_mode(&self) -> crate::types::ExecutionMode {
+                crate::types::ExecutionMode::Parallel
+            }
+        }
+        state.tools = vec![Arc::new(ParallelTool {
+            counter,
+            parameters: serde_json::json!({"type": "object"}),
+        })];
+        let persist = unsealed(&fx);
+        let calls = vec![
+            ToolCall {
+                tool_call_id: "p1".into(),
+                tool_name: "parallel_tool".into(),
+                args: serde_json::json!({}),
+            },
+            ToolCall {
+                tool_call_id: "p2".into(),
+                tool_name: "parallel_tool".into(),
+                args: serde_json::json!({}),
+            },
+        ];
+        run_tools(&env, &mut state, &persist, 0, String::new(), calls, vec![])
+            .await
+            .unwrap();
+        assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let events = fx.emitter.take_buffer();
+        let cancelled = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.body, Some(crate::proto::gait::log::v1::event::Body::Payload(payload))
+                    if matches!(&payload.kind, Some(crate::proto::gait::log::v1::payload::Kind::ToolResult(result))
+                        if result.output.contains("[Cancelled] not run")))
+            })
+            .count();
+        assert_eq!(cancelled, 2);
     }
 
     #[tokio::test]

@@ -794,7 +794,16 @@ async fn relay_brain_turn_inner(
         match signal.body {
             Some(signal::Body::Impulse(impulse)) => {
                 let stdin_writer = Arc::clone(&child_stdin);
-                if impulse.tool == "spawn_agent" {
+                if stop_requested(signal_slot) || group.stop_requested() {
+                    state.inflight.spawn(async move {
+                        handlers::reply_feedback(
+                            stdin_writer,
+                            corr_id,
+                            handlers::error_feedback("the run is stopping; the tool was not run"),
+                        )
+                        .await;
+                    });
+                } else if impulse.tool == "spawn_agent" {
                     let ctx = ctx.clone();
                     let gd = gait_dir.to_path_buf();
                     let sid = session_id.to_string();

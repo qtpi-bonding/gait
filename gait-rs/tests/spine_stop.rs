@@ -502,6 +502,74 @@ async fn stopped_during_a_tool_call_says_cancelled() {
     assert!(events.iter().any(|event| matches!(event_kind(event), Some(payload::Kind::ToolResult(result)) if result.call_id == "call-1" && result.output.contains("cancelled"))));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_tool_requested_after_a_stop_is_not_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    set_hang(tmp.path(), 120_000);
+    std::fs::write(tmp.path().join("mock_ignore_term"), b"").unwrap();
+    std::fs::write(tmp.path().join("mock_tool_after_stop"), b"").unwrap();
+    let cascade = CascadeKillHandle::new();
+    let dir = tmp.path().to_path_buf();
+    let thread_cascade = cascade.clone();
+    let stopper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if dir.join("mock_pid").exists() {
+                let handle = thread_cascade.kill_in_background();
+                std::fs::write(dir.join("mock_go"), b"").unwrap();
+                if let Some(handle) = handle {
+                    handle.join().unwrap();
+                }
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    });
+    let run = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_one_with_cascade(tmp.path(), "stop5", &[], &cascade),
+    )
+    .await
+    .expect("stopping turn timed out");
+    assert!(stopper.join().unwrap());
+    let feedback = std::fs::read_to_string(tmp.path().join("mock_feedback")).unwrap();
+    assert!(feedback.contains("the run is stopping"), "{feedback}");
+    let events = gait_core::session::log::read_events(&gait_core::session::live::log_path(
+        tmp.path(),
+        "stop5",
+    ))
+    .unwrap();
+    let cancellation = events
+        .iter()
+        .find(|event| {
+            matches!(
+                event_kind(event),
+                Some(payload::Kind::CancellationSignal(_))
+            )
+        })
+        .expect("CancellationSignal");
+    let turn = events
+        .iter()
+        .find_map(|event| match event_kind(event) {
+            Some(payload::Kind::TurnResult(result)) => Some(result),
+            _ => None,
+        })
+        .expect("TurnResult");
+    match turn.outcome.as_ref() {
+        Some(turn_result::Outcome::Cancelled(cancelled)) => {
+            assert_eq!(cancelled.signal_event_id, cancellation.id);
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+    assert!(!run
+        .0
+        .diagnostics
+        .iter()
+        .any(|(diag, _)| matches!(diag, Diag::Error)));
+}
+
 #[tokio::test]
 async fn brain_killed_without_a_stop_is_a_failure() {
     let tmp = tempfile::tempdir().unwrap();

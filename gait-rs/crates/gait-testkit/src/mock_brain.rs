@@ -2,7 +2,7 @@
 // Ignores all argv except `--gait-dir <DIR>`; replays a prebaked frame blob.
 use std::io::{Read, Write};
 
-use gait_core::proto::gait::sandbox::v1::{signal, BrainInit, Signal};
+use gait_core::proto::gait::sandbox::v1::{signal, BrainInit, Impulse, Signal};
 use prost::Message;
 
 fn arg_value(flag: &str) -> Option<String> {
@@ -186,6 +186,10 @@ pub fn run() {
         return;
     }
 
+    // mock_tool_after_stop: after the test writes mock_go, request one tool and record the answer.
+    if dir.join("mock_tool_after_stop").exists() {
+        tool_after_stop(&dir, &mut stdin, &mut stdout);
+    }
     // mock_hang_ms: sleep AFTER sending frames (brain sends output then hangs).
     // Use this to arm the watchdog then go silent.
     if let Ok(ms) = std::fs::read_to_string(dir.join("mock_hang_ms")) {
@@ -194,6 +198,65 @@ pub fn run() {
         }
     }
     end(&dir);
+}
+
+/// Waits for `mock_go`, then requests one tool after the stop and publishes the
+/// Feedback text the spine answered with to `mock_feedback`.
+fn tool_after_stop(dir: &std::path::Path, stdin: &mut impl Read, stdout: &mut impl Write) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !dir.join("mock_go").exists() {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let corr_id = 1;
+    let impulse = Signal {
+        corr_id,
+        body: Some(signal::Body::Impulse(Impulse {
+            tool: "shell".into(),
+            args: Some(pbjson_types::Struct {
+                fields: [(
+                    "command".to_string(),
+                    pbjson_types::Value {
+                        kind: Some(pbjson_types::value::Kind::StringValue("true".into())),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            }),
+            ..Default::default()
+        })),
+    };
+    let encoded = impulse.encode_to_vec();
+    stdout
+        .write_all(&[1u8])
+        .expect("mock_brain: could not write the impulse");
+    stdout
+        .write_all(&(encoded.len() as u32).to_be_bytes())
+        .expect("mock_brain: could not write the impulse");
+    stdout
+        .write_all(&encoded)
+        .expect("mock_brain: could not write the impulse");
+    stdout
+        .flush()
+        .expect("mock_brain: could not write the impulse");
+    while let Some(frame) = read_one_frame(stdin) {
+        if frame.corr_id != corr_id {
+            continue;
+        }
+        if let Some(signal::Body::Feedback(feedback)) = frame.body {
+            let text = match feedback.result.and_then(|value| value.kind) {
+                Some(pbjson_types::value::Kind::StringValue(text)) => text,
+                _ => String::new(),
+            };
+            let tmp = dir.join("mock_feedback.tmp");
+            std::fs::write(&tmp, text).expect("mock_brain: could not write feedback");
+            std::fs::rename(tmp, dir.join("mock_feedback"))
+                .expect("mock_brain: could not publish feedback");
+            return;
+        }
+    }
 }
 
 /// Ends the brain the way the `mock_stderr` and `mock_exit` files say.

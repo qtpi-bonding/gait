@@ -10,6 +10,7 @@ repository.workspace = true
 gait-core = { path = "../.." }
 libc = "0.2"
 prost = "0.13"
+pbjson-types = "0.7"
 
 [features]
 default = []
