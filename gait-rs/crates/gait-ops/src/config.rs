@@ -304,6 +304,43 @@ mod tests {
     }
 
     #[test]
+    fn set_leaves_a_config_that_cannot_be_read_unchanged() {
+        let dir = ws();
+        let path = dir.path().join("gait.jsonc");
+        let original = b"{\n  // \xff\n  \"model\": \"a/b\"\n}\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = set(dir.path(), "max_iter", serde_json::json!(50)).unwrap_err();
+        assert!(
+            matches!(
+                coded_error::downcast_ref::<OpError>(&err),
+                Some(OpError::Conflict(_))
+            ),
+            "unreadable config must surface as Conflict, got {err:?}"
+        );
+        assert!(format!("{err:#}").contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn get_fails_on_a_config_that_cannot_be_read() {
+        let dir = ws();
+        let path = dir.path().join("gait.jsonc");
+        let original = b"{\n  // \xff\n  \"model\": \"a/b\"\n}\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = get(dir.path(), "max_iter").unwrap_err();
+        assert!(
+            matches!(
+                coded_error::downcast_ref::<OpError>(&err),
+                Some(OpError::Conflict(_))
+            ),
+            "unreadable config must surface as Conflict, got {err:?}"
+        );
+        assert!(format!("{err:#}").contains(&path.display().to_string()));
+    }
+
+    #[test]
     fn set_writes_an_arbitrary_top_level_key() {
         let dir = ws();
         std::fs::write(dir.path().join("gait.jsonc"), "{}\n").unwrap();

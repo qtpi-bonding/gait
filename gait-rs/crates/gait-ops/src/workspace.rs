@@ -361,6 +361,16 @@ pub fn init(params: InitParams) -> anyhow::Result<InitOutcome> {
 mod tests {
     use super::*;
 
+    fn init_in_codebase() -> (tempfile::TempDir, anyhow::Result<InitOutcome>) {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        let result = init(InitParams {
+            path: repo.path().join("gait-home"),
+            force: true,
+        });
+        (repo, result)
+    }
+
     #[test]
     fn global_gait_home_is_not_a_workspace_target() {
         let home =
@@ -520,6 +530,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scaffold_leaves_a_gitignore_that_cannot_be_read_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".gitignore");
+        let original = b"keep-me\n\xff\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = scaffold_gait_dir(dir.path()).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn scaffold_keeps_the_gitignore_content() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "mine").unwrap();
+
+        scaffold_gait_dir(dir.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+            "mine\n.active/\nUSER.md\n.gait-ws.lock\nlocal-runners/\n"
+        );
+    }
+
     mod init_tests {
         use super::*;
 
@@ -602,6 +637,55 @@ mod tests {
             let gi = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
             assert_eq!(gi.matches("USER.md").count(), 1, "USER.md appears once");
             assert_eq!(gi.matches(".active/").count(), 1, ".active/ appears once");
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn init_leaves_a_codebase_gitignore_that_cannot_be_read_unchanged() {
+            let repo = tempfile::tempdir().unwrap();
+            git2::Repository::init(repo.path()).unwrap();
+            let path = repo.path().join(".gitignore");
+            let original = b"keep-me\n\xff\n";
+            std::fs::write(&path, original).unwrap();
+
+            let err = init(InitParams {
+                path: repo.path().join("gait-home"),
+                force: true,
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(&path.display().to_string()));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn init_creates_a_missing_codebase_gitignore() {
+            let (repo, result) = init_in_codebase();
+            let outcome = result.unwrap();
+            assert!(outcome.gitignored);
+            assert_eq!(
+                std::fs::read_to_string(repo.path().join(".gitignore")).unwrap(),
+                "gait-home/\n"
+            );
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn init_keeps_the_codebase_gitignore_content() {
+            let repo = tempfile::tempdir().unwrap();
+            git2::Repository::init(repo.path()).unwrap();
+            std::fs::write(repo.path().join(".gitignore"), "target").unwrap();
+
+            init(InitParams {
+                path: repo.path().join("gait-home"),
+                force: true,
+            })
+            .unwrap();
+
+            assert_eq!(
+                std::fs::read_to_string(repo.path().join(".gitignore")).unwrap(),
+                "target\ngait-home/\n"
+            );
         }
     }
 
