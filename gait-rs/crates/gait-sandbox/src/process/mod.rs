@@ -503,6 +503,8 @@ mod linux {
     /// gait-acp hosting many sessions) would share one `gait-{pid}` cgroup and
     /// `kill_all` on one turn would kill the others' brains.
     static NEXT_CGROUP_ID: AtomicU64 = AtomicU64::new(0);
+    /// Serializes detached cgroup creation and cleanup within this process.
+    static DETACHED_GROUPS: Mutex<()> = Mutex::new(());
     const SUBAGENT_PREFIX: &str = "subagent-";
     const SUBAGENT_WORK: &str = "work";
     const KILL_PASSES: usize = 100;
@@ -753,16 +755,25 @@ mod linux {
         Some((subagent.parent()?.to_path_buf(), pid))
     }
 
-    /// Remove empty detached groups belonging to this containment.
+    /// Remove empty detached groups belonging to this containment or this process.
     fn remove_empty_detached_groups(dir: &std::path::Path) {
+        let _lock = DETACHED_GROUPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(parent) = dir.parent() else { return };
         let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
             return;
         };
         let prefix = format!("{name}-detached-");
+        let process_prefix = format!("gait-{}-", std::process::id());
+        let process_suffix = format!("-detached-{}", std::process::id());
         if let Ok(entries) = std::fs::read_dir(parent) {
             for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let entry_name = entry.file_name().to_string_lossy().into_owned();
+                if entry_name.starts_with(&prefix)
+                    || (entry_name.starts_with(&process_prefix)
+                        && entry_name.ends_with(&process_suffix))
+                {
                     let _ = std::fs::remove_dir(entry.path());
                 }
             }
@@ -1007,6 +1018,11 @@ mod linux {
         }
 
         fn spawn_detached(&self, mut cmd: Command) -> io::Result<(Child, i32)> {
+            let _lock = self.in_cgroup_mode().then(|| {
+                DETACHED_GROUPS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
             if self.in_cgroup_mode() {
                 let dir = self.cgroup_dir.as_ref().unwrap();
                 let group = std::path::PathBuf::from(format!(
@@ -1276,6 +1292,16 @@ mod linux {
 
         struct ChildCleanup(Option<Child>);
 
+        struct DirCleanup(Vec<PathBuf>);
+
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    remove_cgroup_dir_with_retry(path, 20, Duration::from_millis(50));
+                }
+            }
+        }
+
         impl Drop for ChildCleanup {
             fn drop(&mut self) {
                 if let Some(child) = &mut self.0 {
@@ -1496,14 +1522,31 @@ mod linux {
             let dir = test_dir();
             let args = dir.join("args");
             let ready = dir.join("ready");
+            let enrolled_ready = dir.join("enrolled-ready");
+            let detached_dir = if cgroup {
+                handle.as_ref().map(|handle| {
+                    std::path::PathBuf::from(format!("{handle}-detached-{}", std::process::id()))
+                })
+            } else {
+                None
+            };
+            let _dirs = DirCleanup(detached_dir.clone().into_iter().collect());
+            let enrolled_command = " : > \"$READY\"; exec sleep 60";
+            let enrolled = enrolled_script(&c, enrolled_command, &enrolled_ready, None);
+            let mut enrolled_cleanup = ChildCleanup(Some(enrolled));
+            wait_ready(&enrolled_ready);
             let mut cmd = Command::new("sh");
             cmd.arg("-c")
                 .arg("echo \"$#\" > \"$ARGS\"; : > \"$READY\"; exec sleep 60")
                 .env("ARGS", &args)
                 .env("READY", &ready);
-            let (child, _) = c.spawn_detached(cmd).expect("spawn detached");
+            let (child, pid) = c.spawn_detached(cmd).expect("spawn detached");
             let mut cleanup = ChildCleanup(Some(child));
+            assert_eq!(unsafe { libc::getsid(pid) }, pid);
             wait_ready(&ready);
+            if cgroup {
+                assert!(detached_dir.as_ref().expect("detached directory").exists());
+            }
             assert_eq!(
                 std::fs::read_to_string(&args)
                     .expect("detached child arguments")
@@ -1520,6 +1563,11 @@ mod linux {
                 .is_none());
             c.stop().expect("stop");
             c.kill_all().expect("kill_all");
+            assert!(wait_dead(
+                enrolled_cleanup.0.as_mut().expect("enrolled child"),
+                Duration::from_secs(2)
+            )
+            .is_some());
             drop(c);
             std::thread::sleep(Duration::from_millis(500));
             assert!(cleanup
@@ -1530,14 +1578,7 @@ mod linux {
                 .expect("try_wait detached child")
                 .is_none());
 
-            if let Some(handle) = handle {
-                let detached =
-                    std::path::PathBuf::from(format!("{handle}-detached-{}", std::process::id()));
-                kill_and_wait(cleanup.0.as_mut().expect("detached child"));
-                remove_cgroup_dir_with_retry(&detached, 20, Duration::from_millis(50));
-            } else {
-                kill_and_wait(cleanup.0.as_mut().expect("detached child"));
-            }
+            kill_and_wait(cleanup.0.as_mut().expect("detached child"));
             std::fs::remove_dir_all(dir).expect("remove test directory");
         }
 
@@ -1590,16 +1631,26 @@ mod linux {
             };
             let handle = owner.handle().expect("cgroup handle");
             let own_empty = std::path::PathBuf::from(format!("{handle}-detached-1"));
-            let other_empty = std::path::PathBuf::from(format!("{handle}0-detached-1"));
+            let own_pid = std::process::id();
+            let earlier_empty = Path::new(&handle)
+                .with_file_name(format!("gait-{own_pid}-999999-detached-{own_pid}"));
+            let other_empty =
+                Path::new(&handle).with_file_name(format!("gait-1-0-detached-{own_pid}"));
+            let peer_group = std::path::PathBuf::from(format!("{handle}-detached-{own_pid}"));
+            let _dirs = DirCleanup(vec![
+                own_empty.clone(),
+                earlier_empty.clone(),
+                other_empty.clone(),
+                peer_group.clone(),
+            ]);
             std::fs::create_dir(&own_empty).expect("create owned empty group");
+            std::fs::create_dir(&earlier_empty).expect("create earlier empty group");
             std::fs::create_dir(&other_empty).expect("create peer empty group");
 
             let mut cmd = Command::new("sleep");
             cmd.arg("60");
             let (peer, _) = owner.spawn_detached(cmd).expect("spawn detached peer");
             let mut cleanup = ChildCleanup(Some(peer));
-            let peer_group =
-                std::path::PathBuf::from(format!("{handle}-detached-{}", std::process::id()));
             let started = Instant::now();
             drop(owner);
             let elapsed = started.elapsed();
@@ -1616,11 +1667,10 @@ mod linux {
                 .is_none());
             assert!(peer_group.exists());
             assert!(!own_empty.exists());
+            assert!(!earlier_empty.exists());
             assert!(other_empty.exists());
 
             kill_and_wait(cleanup.0.as_mut().expect("detached peer"));
-            remove_cgroup_dir_with_retry(&peer_group, 20, Duration::from_millis(50));
-            remove_cgroup_dir_with_retry(&other_empty, 20, Duration::from_millis(50));
         }
 
         /// Regression: two owner containments in ONE process (gait-acp hosts
@@ -1934,10 +1984,19 @@ mod linux {
             };
             let dir = test_dir();
             let group = owner.subagent_group().expect("group");
+            let group_path = PathBuf::from(group.handle().unwrap());
+            let detached_path = PathBuf::from(format!(
+                "{}-detached-{}",
+                detached_base(&group_path.join(SUBAGENT_WORK)).display(),
+                std::process::id()
+            ));
+            let _dirs = DirCleanup(vec![detached_path.clone(), group_path]);
             let child = CgroupContainment::new_inherited(group.handle().unwrap().to_owned());
             let mut detached_cmd = Command::new("sh");
-            detached_cmd.arg("-c").arg("sleep 30");
-            let (mut detached, pid) = child.spawn_detached(detached_cmd).expect("detached");
+            detached_cmd.arg("-c").arg("exec sleep 30");
+            let (detached, pid) = child.spawn_detached(detached_cmd).expect("detached");
+            let mut child_cleanup = ChildCleanup(Some(detached));
+            assert!(detached_path.exists());
             let proc_cgroup =
                 std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("proc cgroup");
             let owner_handle = owner.handle().unwrap();
@@ -1946,14 +2005,13 @@ mod linux {
             assert!(!proc_cgroup.contains(&format!("{owner_name}/")));
             owner.kill_all().expect("kill owner");
             std::thread::sleep(Duration::from_millis(200));
-            assert!(detached.try_wait().expect("detached wait").is_none());
-            kill_and_wait(&mut detached);
-            let detached_path = std::path::PathBuf::from(format!(
-                "{}-detached-{}",
-                detached_base(std::path::Path::new(&owner_handle)).display(),
-                std::process::id()
-            ));
-            std::fs::remove_dir_all(detached_path).ok();
+            assert!(child_cleanup
+                .0
+                .as_mut()
+                .expect("detached child")
+                .try_wait()
+                .expect("detached wait")
+                .is_none());
             std::fs::remove_dir_all(dir).ok();
         }
 

@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -195,6 +196,7 @@ pub(super) struct Run {
     pub(super) model: FakeModel,
     _identity: TempIdentityDir,
     recorded: Arc<Mutex<Vec<i32>>>,
+    pub(super) dirs_before: HashSet<OsString>,
 }
 impl Run {
     pub(super) fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
@@ -242,6 +244,7 @@ impl Run {
             .unwrap()
             .success());
         let model = FakeModel::start(plan);
+        let dirs_before = gait_cgroup_names();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -317,6 +320,7 @@ impl Run {
             model,
             _identity: identity,
             recorded: Arc::new(Mutex::new(Vec::new())),
+            dirs_before,
         }
     }
     pub(super) fn pid(&self) -> i32 {
@@ -366,31 +370,32 @@ impl Run {
 }
 impl Drop for Run {
     fn drop(&mut self) {
-        let mut pids = self.recorded.lock().unwrap().clone();
+        let recorded = self.recorded.lock().unwrap().clone();
+        let mut pids = recorded.clone();
         pids.extend(descendants(self.pid()));
         pids.push(self.pid());
         pids.sort_unstable();
         pids.dedup();
         unsafe {
             for p in &pids {
-                libc::kill(*p, libc::SIGKILL);
+                if !recorded.contains(p) || run_process_matches(*p, &self.gd, self._tmp.path()) {
+                    libc::kill(*p, libc::SIGKILL);
+                }
             }
             libc::kill(-self.pid(), libc::SIGKILL);
         }
         let _ = self.child.wait();
         sweep_run_processes(&self.gd, self._tmp.path());
-        let uid = unsafe { libc::getuid() };
-        let base = PathBuf::from(format!(
-            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
-        ));
+        let base = gait_cgroup_base();
         let mut dirs = Vec::new();
         if let Ok(entries) = fs::read_dir(&base) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if pids
-                    .iter()
-                    .any(|pid| name.starts_with(&format!("gait-{pid}-")))
+                if !self.dirs_before.contains(&entry.file_name())
+                    && pids
+                        .iter()
+                        .any(|pid| name.starts_with(&format!("gait-{pid}-")))
                 {
                     collect_dirs(&entry.path(), &mut dirs);
                 }
@@ -401,6 +406,25 @@ impl Drop for Run {
             let _ = fs::remove_dir(dir);
         }
     }
+}
+
+pub(super) fn gait_cgroup_base() -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    ))
+}
+
+pub(super) fn gait_cgroup_names() -> HashSet<OsString> {
+    fs::read_dir(gait_cgroup_base())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy().starts_with("gait-").then_some(name)
+        })
+        .collect()
 }
 
 fn collect_dirs(path: &Path, out: &mut Vec<PathBuf>) {
@@ -414,9 +438,18 @@ fn collect_dirs(path: &Path, out: &mut Vec<PathBuf>) {
     out.push(path.to_path_buf());
 }
 
-fn sweep_run_processes(gd: &Path, tmp: &Path) {
+fn run_process_matches(pid: i32, gd: &Path, tmp: &Path) -> bool {
     let gd = gd.as_os_str().as_encoded_bytes();
     let tmp = fs::canonicalize(tmp).unwrap();
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|cmdline| cmdline.windows(gd.len()).any(|window| window == gd))
+        .unwrap_or(false)
+        || fs::read_link(format!("/proc/{pid}/cwd"))
+            .map(|cwd| cwd.starts_with(&tmp))
+            .unwrap_or(false)
+}
+
+fn sweep_run_processes(gd: &Path, tmp: &Path) {
     let own_pid = std::process::id() as i32;
     for pass in 0..20 {
         let mut found = false;
@@ -427,13 +460,7 @@ fn sweep_run_processes(gd: &Path, tmp: &Path) {
             if pid == own_pid {
                 continue;
             }
-            let cmdline_matches = fs::read(entry.path().join("cmdline"))
-                .map(|cmdline| cmdline.windows(gd.len()).any(|window| window == gd))
-                .unwrap_or(false);
-            let cwd_matches = fs::read_link(entry.path().join("cwd"))
-                .map(|cwd| cwd.starts_with(&tmp))
-                .unwrap_or(false);
-            if cmdline_matches || cwd_matches {
+            if run_process_matches(pid, gd, tmp) {
                 found = true;
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);

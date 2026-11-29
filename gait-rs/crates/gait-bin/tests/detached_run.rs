@@ -238,21 +238,74 @@ fn a_detached_agent_of_a_blocking_subagent_outlives_it_and_the_parent() {
 #[test]
 #[serial]
 fn a_detached_agent_of_a_detached_agent_outlives_it() {
-    let mut run = Run::start(nested_plan(true, false));
+    let mut run = Run::start(nested_plan(true, true));
     run.wait_held();
-    let deep = wait_agent(&run, "deep");
+    let child = wait_agent(&run, "child");
     mode(find_brain(run.pid()));
+    release(&run, "child");
+    let deep = wait_agent(&run, "deep");
     wait_log(
         &run,
         "CHILD-TASK",
         NOT_PARENT,
         &["turnResult", "child-done"],
     );
+    assert!(wait_dead(child.spine, 15));
     thread::sleep(Duration::from_secs(1));
     assert!(alive(deep.spine));
     finishes(&run, &deep, "DEEP-TASK", NOT_DEEP, "deep-done");
     run.release();
     assert_eq!(run.finish(), 0);
+}
+
+fn stopped_nested_plan() -> HashMap<(Role, usize), Reply> {
+    let mut p = HashMap::new();
+    p.insert((Role::Parent, 0), spawn_detached("CHILD-TASK"));
+    p.insert((Role::Parent, 1), parent_hold());
+    p.insert((Role::Child, 0), spawn_detached("DEEP-TASK"));
+    p.insert((Role::Child, 1), hold("child"));
+    p.insert((Role::Child, 2), Reply::Text("child-done"));
+    p.insert((Role::Deep, 0), hold("deep"));
+    p.insert((Role::Deep, 1), Reply::Text("deep-done"));
+    p
+}
+
+fn stopped_detached_ancestor(signal: i32) {
+    let mut run = Run::start(stopped_nested_plan());
+    run.wait_held();
+    let child = wait_agent(&run, "child");
+    let deep = wait_agent(&run, "deep");
+    mode(find_brain(run.pid()));
+    assert!(alive(child.spine));
+    assert!(alive(deep.spine));
+    unsafe { libc::kill(child.spine, signal) };
+    assert!(wait_dead(child.spine, 15));
+    if signal == libc::SIGINT {
+        wait_log(
+            &run,
+            "CHILD-TASK",
+            NOT_PARENT,
+            &["turnResult", "runCancelled"],
+        );
+    }
+    thread::sleep(Duration::from_secs(1));
+    assert!(alive(run.pid()));
+    finishes(&run, &deep, "DEEP-TASK", NOT_DEEP, "deep-done");
+    release(&run, "child");
+    run.release();
+    assert_eq!(run.finish(), 0);
+}
+
+#[test]
+#[serial]
+fn a_detached_agent_of_a_detached_agent_outlives_its_stop() {
+    stopped_detached_ancestor(libc::SIGINT);
+}
+
+#[test]
+#[serial]
+fn a_detached_agent_of_a_detached_agent_outlives_its_sigkill() {
+    stopped_detached_ancestor(libc::SIGKILL);
 }
 
 #[test]
@@ -333,16 +386,21 @@ fn a_finished_detached_agent_resumes_its_parent() {
     panic!("parent was not resumed; {}", context(&run));
 }
 
-fn gait_dirs(base: &Path, spines: &[i32]) -> Vec<PathBuf> {
+fn gait_dirs(
+    base: &Path,
+    spines: &[i32],
+    dirs_before: &std::collections::HashSet<std::ffi::OsString>,
+) -> Vec<PathBuf> {
     fs::read_dir(base)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if spines
-                .iter()
-                .any(|pid| name.starts_with(&format!("gait-{pid}-")))
+            if !dirs_before.contains(&entry.file_name())
+                && spines
+                    .iter()
+                    .any(|pid| name.starts_with(&format!("gait-{pid}-")))
             {
                 Some(entry.path())
             } else {
@@ -399,6 +457,7 @@ fn no_empty_cgroup_directory_is_left_after_a_normal_run() {
         let parent_brain = find_brain(run.pid());
         let is_cgroup = mode(parent_brain);
         let base = cgroup_base(&run, parent_brain);
+        let dirs_before = run.dirs_before.clone();
         let mut spines = vec![run.pid(), child.spine];
         if deep_case {
             release(&run, "child");
@@ -423,11 +482,11 @@ fn no_empty_cgroup_directory_is_left_after_a_normal_run() {
         assert_eq!(run.finish(), 0);
         if is_cgroup {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline && !gait_dirs(&base, &spines).is_empty() {
+            while Instant::now() < deadline && !gait_dirs(&base, &spines, &dirs_before).is_empty() {
                 thread::sleep(Duration::from_millis(100));
             }
         }
-        let left = gait_dirs(&base, &spines);
+        let left = gait_dirs(&base, &spines, &dirs_before);
         assert!(left.is_empty(), "leftover cgroups: {left:?}");
     }
 }

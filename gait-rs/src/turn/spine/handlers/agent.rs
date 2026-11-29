@@ -396,6 +396,8 @@ mod tests {
             r#"{"inference":"mock","allow":[],"tools":[]}"#,
         )
         .unwrap();
+        let mut ctx = test_ctx(ws.path(), "parent01", Some(identity.clone()));
+        ctx.group = Arc::new(crate::process::NoopContainment::new());
         let fb = handle_spawn_agent(
             SpawnAgentArgs {
                 task: "do X".into(),
@@ -404,7 +406,7 @@ mod tests {
                 context_files: None,
                 detached: true,
             },
-            test_ctx(ws.path(), "parent01", Some(identity.clone())),
+            ctx,
         )
         .await;
         // result is a proto Struct; extract session_id directly as a StringValue field.
@@ -451,6 +453,7 @@ mod tests {
             std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut ctx = test_ctx(ws.path(), "parent-stop", Some(identity));
             ctx.exe = exe;
+            ctx.group = Arc::new(crate::process::NoopContainment::new());
             ctx.group.stop().unwrap();
             let feedback = handle_spawn_agent(
                 SpawnAgentArgs {
@@ -500,6 +503,8 @@ mod tests {
         )
         .unwrap();
         let schema = serde_json::json!({"type": "object", "required": ["answer"]});
+        let mut ctx = test_ctx(ws.path(), "parent-schema-01", Some(identity.clone()));
+        ctx.group = Arc::new(crate::process::NoopContainment::new());
         let fb = handle_spawn_agent(
             SpawnAgentArgs {
                 task: "answer the question".into(),
@@ -508,7 +513,7 @@ mod tests {
                 context_files: None,
                 detached: true, // fire-and-forget so we don't need a real binary
             },
-            test_ctx(ws.path(), "parent-schema-01", Some(identity.clone())),
+            ctx,
         )
         .await;
         // Extract the child session id from the returned Feedback.
