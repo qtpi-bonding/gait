@@ -173,7 +173,8 @@ impl NerveWriter {
         let signal = signal.clone();
         // A task of its own: a caller dropped mid-send must not leave half a
         // frame on the pipe. Dropped while waiting for the lock, it sends nothing.
-        tokio::spawn(async move { write_signal(&mut *w, &signal).await })
+        let write = async move { write_signal(&mut *w, &signal).await };
+        tokio::spawn(crate::trace::in_current_span(write))
             .await
             .context("nerve writer task")?
     }
