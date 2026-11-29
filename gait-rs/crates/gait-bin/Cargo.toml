@@ -104,6 +104,7 @@ zeroize = "1"
 prost        = "0.13"
 pbjson-types = "0.7"
 concord-telemetry = { workspace = true, features = ["testing"] }
+libc = "0.2"
 
 # All gait-bin integration tests that share no process-global state are
 # modules of this one program (tests/main.rs): one binary instead of many

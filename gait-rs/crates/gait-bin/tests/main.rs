@@ -15,6 +15,7 @@ mod reply;
 mod retired_event_kind;
 mod run_tool_hand;
 mod sessions_and_log;
+mod stop_run;
 mod turn_fallback;
 mod workflow_gait_dir_order;
 mod workspace;

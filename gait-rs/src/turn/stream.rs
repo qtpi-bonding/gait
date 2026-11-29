@@ -11,10 +11,10 @@
 //! per-chunk) are reproduced verbatim, in the same order, with the same
 //! `biased;` priority.
 //!
-//! Every failure mode here (cancel-during-connect, all four `ProviderError`
-//! stream-error variants, and the generic stream-error catch-all) collapses
-//! to `Err(anyhow::Error)` — the caller converts that into
-//! `StepOutcome::Fail` uniformly, matching Task 12's Fail-path behavior.
+//! Connect cancellation returns an empty [`StepYield`] so the caller's normal
+//! post-step cancellation check records a cancelled turn. All other failure
+//! modes here (the `ProviderError` stream-error variants and the generic
+//! stream-error catch-all) collapse to `Err(anyhow::Error)`.
 //! The *separate* post-stream cancellation check (Esc pressed while the
 //! step's tool-call events were still being processed) is NOT this
 //! function's concern — the driver checks that itself, immediately after
@@ -88,7 +88,13 @@ pub(crate) async fn run_step(
     let mut chunk_stream = tokio::select! {
         biased;
         _ = cancel_token_fut(env.cancel) => {
-            return Err(anyhow::anyhow!("provider cancelled during connect"));
+            return Ok(StepYield {
+                step_text: String::new(),
+                step_tool_calls: vec![],
+                post_tool_text: vec![],
+                step_thinking_text: String::new(),
+                step_thinking_signature: String::new(),
+            });
         }
         // The coded error rides along, so a connect-phase 429 that exhausts its
         // retries reaches the turn's error record as `gait.provider.http`.
