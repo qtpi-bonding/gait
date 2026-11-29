@@ -26,6 +26,7 @@ mod run_output_split;
 mod scope_check_one_door;
 mod shell_override_one_reader;
 mod spine_checkpoint_enrich;
+mod spine_config;
 mod spine_dispatch;
 mod spine_locking;
 mod spine_persistence;

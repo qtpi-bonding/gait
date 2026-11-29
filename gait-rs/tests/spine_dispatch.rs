@@ -9,9 +9,7 @@
 
 use crate::common::*;
 
-use gait_core::embed::{
-    BrainLaunch, CascadeKillHandle, LoopConfig, RecordingSink, TurnDriver, TurnSink,
-};
+use gait_core::embed::{BrainLaunch, CascadeKillHandle, RecordingSink, TurnDriver, TurnSink};
 use std::cell::RefCell;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -26,11 +24,12 @@ struct SpyDriver {
 
 #[async_trait::async_trait(?Send)]
 impl TurnDriver for SpyDriver {
-    fn brain_launch(&self, session_id: &str) -> BrainLaunch {
-        self.inner.brain_launch(session_id)
-    }
-    fn turn_config(&mut self) -> LoopConfig {
-        self.inner.turn_config()
+    fn brain_launch(
+        &self,
+        session_id: &str,
+        config: &gait_core::config::GaitConfig,
+    ) -> anyhow::Result<BrainLaunch> {
+        self.inner.brain_launch(session_id, config)
     }
     async fn after_turn(
         &mut self,

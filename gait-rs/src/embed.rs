@@ -148,9 +148,7 @@ impl BrainLaunch {
 #[async_trait::async_trait(?Send)]
 pub trait TurnDriver {
     /// All data needed to spawn `gait __brain` for one turn.
-    fn brain_launch(&self, session_id: &str) -> BrainLaunch;
-    /// `auto`/`max_iter`/`preview` for this turn (used to build BrainInit).
-    fn turn_config(&mut self) -> LoopConfig;
+    fn brain_launch(&self, session_id: &str, config: &GaitConfig) -> anyhow::Result<BrainLaunch>;
     /// After-turn policy (CLI: Scheduler/Harness; REPL: none). Runs on success only.
     async fn after_turn(&mut self, _sink: &mut dyn TurnSink, _result: &RunResult) {}
     /// Turn error/panic policy. CLI → `diagnostic` + `Break` (the post-loop
@@ -286,7 +284,26 @@ pub async fn run_loop(
             TurnStart::Input { bodies, on_durable } => (bodies, on_durable),
             TurnStart::Resume => (Vec::new(), None),
         };
-        let launch = driver.brain_launch(session_id);
+        // This is the one strict gait.jsonc load for this turn. It must precede
+        // launch and every session write, hook, tool, or model request.
+        let launch = match crate::config::load_config_with(
+            gait_dir,
+            crate::config::ConfigLoadPolicy::Strict,
+        )
+        .and_then(|config| {
+            driver
+                .brain_launch(session_id, &config)
+                .map(|launch| (config, launch))
+        }) {
+            Ok(pair) => pair,
+            Err(e) => {
+                if driver.on_turn_error(sink, e).is_break() {
+                    break;
+                }
+                continue;
+            }
+        };
+        let (config, launch) = launch;
         // Safety invariant (design §7): the gait-dir holds the agent's own config,
         // permissions, and audit log. If it is inside the codebase it is inside the
         // writable sandbox scope, so the model could rewrite its permissions /
@@ -310,6 +327,7 @@ pub async fn run_loop(
             session_id,
             &launch.gait_bin,
             &launch.sandbox_cfg,
+            &config,
             launch.sandbox_on,
             launch.allow_intree,
             launch.auto,
@@ -907,6 +925,7 @@ pub async fn run_one_off_turn(
         result_schema: Some(schema),
         hands_free: true,
     };
+    let config = crate::config::GaitConfig::default();
 
     let mut sink = RecordingSink::default();
     crate::turn::spine::relay_brain_turn(
@@ -915,6 +934,7 @@ pub async fn run_one_off_turn(
         session_id,
         exe,
         sandbox_cfg,
+        &config,
         sandbox_on,
         /* allow_intree */ false,
         /* auto */ true,

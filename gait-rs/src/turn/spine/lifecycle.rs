@@ -56,10 +56,10 @@ pub enum TurnMode {
 pub fn build_turn_profile(
     gait_dir: &std::path::Path,
     codebase: &std::path::Path,
+    loaded: &crate::config::GaitConfig,
     inputs: &ProfileInputs,
 ) -> crate::profile::Profile {
     use crate::config::resolver::{ConfigResolver, Overrides};
-    let loaded = crate::config::load_config(gait_dir);
     // consumer layer: nothing (gait.jsonc is already baked into `loaded`)
     // per-call layer: CLI allow/deny overrides (only when non-empty, to preserve additive semantics)
     let per_call = Overrides {
@@ -88,7 +88,7 @@ pub fn build_turn_profile(
         },
         ..Overrides::empty()
     };
-    let mut cfg = ConfigResolver::new(loaded)
+    let mut cfg = ConfigResolver::new(loaded.clone())
         .with(Overrides::empty())
         .with(per_call)
         .resolve();
@@ -955,6 +955,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(ws.path().join("gait.jsonc"), r#"{"inference":"mock"}"#).unwrap();
+        let cfg = crate::config::load_config(ws.path());
         let schema = serde_json::json!({"type":"object","required":["answer"]});
         let inputs = ProfileInputs {
             agent_name: None,
@@ -968,7 +969,7 @@ mod tests {
             hands_free: false,
             verified_goal: None,
         };
-        let p = build_turn_profile(ws.path(), ws.path(), &inputs);
+        let p = build_turn_profile(ws.path(), ws.path(), &cfg, &inputs);
         assert_eq!(p.result_schema, Some(schema));
     }
 
@@ -986,6 +987,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(ws.path().join("gait.jsonc"), r#"{"inference":"mock"}"#).unwrap();
+        let cfg = crate::config::load_config(ws.path());
         let block = "<workflow_status>\nactive:\n  - run-1: gate @ build\n</workflow_status>";
         let inputs = |status_block: Option<String>| ProfileInputs {
             agent_name: None,
@@ -1000,14 +1002,15 @@ mod tests {
             verified_goal: None,
         };
 
-        let with_none = build_turn_profile(ws.path(), ws.path(), &inputs(None));
-        let with_ws = build_turn_profile(ws.path(), ws.path(), &inputs(Some("  \n".into())));
+        let with_none = build_turn_profile(ws.path(), ws.path(), &cfg, &inputs(None));
+        let with_ws = build_turn_profile(ws.path(), ws.path(), &cfg, &inputs(Some("  \n".into())));
         assert_eq!(
             with_ws.instructions, with_none.instructions,
             "whitespace-only status block must compose byte-identically to None"
         );
 
-        let with_block = build_turn_profile(ws.path(), ws.path(), &inputs(Some(block.to_string())));
+        let with_block =
+            build_turn_profile(ws.path(), ws.path(), &cfg, &inputs(Some(block.to_string())));
         assert!(
             with_block.instructions.starts_with(&with_none.instructions),
             "prefix up to the new layer must be unchanged"
@@ -1038,6 +1041,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("gait.jsonc"), r#"{"inference":"mock"}"#).unwrap();
+        let cfg = crate::config::load_config(dir.path());
         let inputs = ProfileInputs {
             agent_name: None,
             status_block: None,
@@ -1050,7 +1054,7 @@ mod tests {
             hands_free: false,
             verified_goal: None,
         };
-        let p = build_turn_profile(dir.path(), dir.path(), &inputs);
+        let p = build_turn_profile(dir.path(), dir.path(), &cfg, &inputs);
         assert_eq!(p.model, "anthropic/x");
         assert!(p.allow.iter().any(|a| a == "read"));
     }
@@ -1060,6 +1064,7 @@ mod tests {
     fn build_turn_profile_panics_without_config_or_override() {
         let dir = tempfile::TempDir::new().unwrap();
         // No gait.jsonc — load_config falls back to GaitConfig::default() which has model: None.
+        let cfg = crate::config::GaitConfig::default();
         let inputs = ProfileInputs {
             agent_name: None,
             status_block: None,
@@ -1073,7 +1078,7 @@ mod tests {
             verified_goal: None,
         };
         // Should panic: no model in config and no model_override supplied.
-        let _ = build_turn_profile(dir.path(), dir.path(), &inputs);
+        let _ = build_turn_profile(dir.path(), dir.path(), &cfg, &inputs);
     }
 
     /// A cancelled turn with an orphan ToolCall leaves a synthesized ToolResult
