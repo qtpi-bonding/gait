@@ -7,6 +7,7 @@
 mod admin_ops;
 mod auth_models;
 mod config;
+mod detached_run;
 mod exit_codes;
 mod gait_min_doc_smoke;
 mod min_composition;

@@ -16,25 +16,27 @@ use identity_keyfile::testkit::TempIdentityDir;
 use serial_test::serial;
 
 #[derive(Clone)]
-enum Reply {
+pub(super) enum Reply {
     Tool(&'static str, String),
     Text(&'static str),
     Hold,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Role {
+pub(super) enum Role {
     Parent,
     Child,
     Deep,
+    Peer,
 }
-struct Request {
-    role: Role,
-    step: usize,
-    tools: String,
+pub(super) struct Request {
+    pub(super) role: Role,
+    pub(super) step: usize,
+    pub(super) tools: String,
+    pub(super) body: String,
 }
-struct FakeModel {
-    port: u16,
-    requests: Arc<Mutex<Vec<Request>>>,
+pub(super) struct FakeModel {
+    pub(super) port: u16,
+    pub(super) requests: Arc<Mutex<Vec<Request>>>,
     hold: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
 }
@@ -115,6 +117,8 @@ fn handle(
         Role::Parent
     } else if user.contains("DEEP-TASK") {
         Role::Deep
+    } else if user.contains("PEER-TASK") {
+        Role::Peer
     } else {
         Role::Child
     };
@@ -125,7 +129,12 @@ fn handle(
         .collect::<Vec<_>>()
         .join("\n");
     let step = messages.iter().filter(|m| m["role"] == "tool").count();
-    seen.lock().unwrap().push(Request { role, step, tools });
+    seen.lock().unwrap().push(Request {
+        role,
+        step,
+        tools,
+        body: serde_json::to_string(&messages).unwrap(),
+    });
     let reply = match plan.get(&(role, step)) {
         Some(reply) => reply.clone(),
         None => {
@@ -177,22 +186,34 @@ fn sse(stream: &mut TcpStream, value: serde_json::Value) {
     stream.flush().unwrap();
 }
 
-struct Run {
-    _tmp: tempfile::TempDir,
-    gd: PathBuf,
-    code: PathBuf,
-    child: Child,
-    stderr: PathBuf,
-    model: FakeModel,
+pub(super) struct Run {
+    pub(super) _tmp: tempfile::TempDir,
+    pub(super) gd: PathBuf,
+    pub(super) code: PathBuf,
+    pub(super) child: Child,
+    pub(super) stderr: PathBuf,
+    pub(super) model: FakeModel,
     _identity: TempIdentityDir,
     recorded: Arc<Mutex<Vec<i32>>>,
 }
 impl Run {
-    fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
-        Self::start_with(plan, None)
+    pub(super) fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
+        Self::start_args(plan, &[])
+    }
+
+    pub(super) fn start_args(plan: HashMap<(Role, usize), Reply>, extra_args: &[&str]) -> Self {
+        Self::construct(plan, None, extra_args)
     }
 
     fn start_with(plan: HashMap<(Role, usize), Reply>, brain_exe: Option<&Path>) -> Self {
+        Self::construct(plan, brain_exe, &[])
+    }
+
+    fn construct(
+        plan: HashMap<(Role, usize), Reply>,
+        brain_exe: Option<&Path>,
+        extra_args: &[&str],
+    ) -> Self {
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let code = tmp.path().join("code");
@@ -277,8 +298,9 @@ impl Run {
                 "--auto-approve",
                 "--inference",
                 "fake",
-                "PARENT-PROMPT",
             ])
+            .args(extra_args)
+            .arg("PARENT-PROMPT")
             .current_dir(&code)
             .stdin(Stdio::null())
             .stdout(Stdio::from(File::create(&stdout).unwrap()))
@@ -297,13 +319,13 @@ impl Run {
             recorded: Arc::new(Mutex::new(Vec::new())),
         }
     }
-    fn pid(&self) -> i32 {
+    pub(super) fn pid(&self) -> i32 {
         self.child.id() as i32
     }
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.model.release.send(()).unwrap();
     }
-    fn wait_held(&self) {
+    pub(super) fn wait_held(&self) {
         self.model
             .hold
             .recv_timeout(Duration::from_secs(60))
@@ -321,7 +343,7 @@ impl Run {
             .map(|r| r.tools.clone())
             .unwrap_or_default()
     }
-    fn finish(&mut self) -> i32 {
+    pub(super) fn finish(&mut self) -> i32 {
         let d = Instant::now() + Duration::from_secs(60);
         loop {
             if let Some(s) = self.child.try_wait().unwrap() {
@@ -338,7 +360,7 @@ impl Run {
     fn stderr(&self) -> String {
         fs::read_to_string(&self.stderr).unwrap_or_default()
     }
-    fn record(&self, pids: &[i32]) {
+    pub(super) fn record(&self, pids: &[i32]) {
         self.recorded.lock().unwrap().extend_from_slice(pids);
     }
 }
@@ -350,14 +372,46 @@ impl Drop for Run {
         pids.sort_unstable();
         pids.dedup();
         unsafe {
-            for p in pids {
-                libc::kill(p, libc::SIGKILL);
+            for p in &pids {
+                libc::kill(*p, libc::SIGKILL);
             }
             libc::kill(-self.pid(), libc::SIGKILL);
         }
         let _ = self.child.wait();
         sweep_run_processes(&self.gd, self._tmp.path());
+        let uid = unsafe { libc::getuid() };
+        let base = PathBuf::from(format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+        ));
+        let mut dirs = Vec::new();
+        if let Ok(entries) = fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if pids
+                    .iter()
+                    .any(|pid| name.starts_with(&format!("gait-{pid}-")))
+                {
+                    collect_dirs(&entry.path(), &mut dirs);
+                }
+            }
+        }
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for dir in dirs {
+            let _ = fs::remove_dir(dir);
+        }
     }
+}
+
+fn collect_dirs(path: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                collect_dirs(&entry.path(), out);
+            }
+        }
+    }
+    out.push(path.to_path_buf());
 }
 
 fn sweep_run_processes(gd: &Path, tmp: &Path) {
@@ -393,7 +447,7 @@ fn sweep_run_processes(gd: &Path, tmp: &Path) {
     }
 }
 
-fn alive(pid: i32) -> bool {
+pub(super) fn alive(pid: i32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|s| {
@@ -405,7 +459,7 @@ fn alive(pid: i32) -> bool {
         })
         .unwrap_or(false)
 }
-fn wait_dead(pid: i32, secs: u64) -> bool {
+pub(super) fn wait_dead(pid: i32, secs: u64) -> bool {
     let d = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < d {
         if !alive(pid) {
@@ -415,7 +469,7 @@ fn wait_dead(pid: i32, secs: u64) -> bool {
     }
     !alive(pid)
 }
-fn descendants(root: i32) -> Vec<i32> {
+pub(super) fn descendants(root: i32) -> Vec<i32> {
     let mut out = Vec::new();
     let mut todo = vec![root];
     while let Some(p) = todo.pop() {
@@ -436,7 +490,7 @@ fn descendants(root: i32) -> Vec<i32> {
     }
     out
 }
-fn find_brain(parent: i32) -> i32 {
+pub(super) fn find_brain(parent: i32) -> i32 {
     for p in descendants(parent) {
         if fs::read(format!("/proc/{p}/cmdline"))
             .unwrap_or_default()
@@ -448,12 +502,12 @@ fn find_brain(parent: i32) -> i32 {
     }
     panic!("no brain")
 }
-fn cgroup_mode(pid: i32) -> bool {
+pub(super) fn cgroup_mode(pid: i32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .unwrap()
         .contains("/gait-")
 }
-fn wait_file(dir: &Path, name: &str) -> i32 {
+pub(super) fn wait_file(dir: &Path, name: &str) -> i32 {
     let d = Instant::now() + Duration::from_secs(60);
     let p = dir.join(name);
     while Instant::now() < d {
@@ -466,19 +520,19 @@ fn wait_file(dir: &Path, name: &str) -> i32 {
     }
     panic!("did not get {}", p.display())
 }
-fn shell(cmd: &str) -> Reply {
+pub(super) fn shell(cmd: &str) -> Reply {
     Reply::Tool(
         "shell",
         serde_json::json!({"cmd": cmd, "reason": "integration test"}).to_string(),
     )
 }
-fn spawn(task: &str) -> Reply {
+pub(super) fn spawn(task: &str) -> Reply {
     Reply::Tool(
         "spawn_agent",
         serde_json::json!({"task": task, "inference": "fake"}).to_string(),
     )
 }
-fn context(run: &Run) -> String {
+pub(super) fn context(run: &Run) -> String {
     format!(
         "stderr:\n{}\nrequests:\n{}",
         run.stderr(),
@@ -527,7 +581,7 @@ fn a_blocking_subagent_completes_and_the_parent_gets_its_result() {
         context(&run)
     );
 }
-fn walk_logs(gd: &Path) -> Vec<String> {
+pub(super) fn walk_logs(gd: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![gd.join(".active")];
     while let Some(p) = stack.pop() {
