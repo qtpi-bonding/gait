@@ -19,7 +19,7 @@ use crate::proto::gait::log::v1::SandboxUnlockItem;
 use crate::proto::Recorder;
 use crate::sandbox::{DenyPolicy, NetworkPolicy, SandboxScope};
 use crate::tools::fs_backend::{BufferedFs, FsBackend, LocalFs};
-use crate::tools::{builtin_tools, ToolCtx};
+use crate::tools::{builtin_tools, ToolCtx, ToolError};
 use gait_proto::gait::sandbox::v1::{
     hand_response, network_scope::Mode, Feedback, HandError, HandResponse, Impulse,
     OutputCaptureMode as ProtoOutputCaptureMode, ProcessRecordProto,
@@ -275,6 +275,7 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
     .ok();
 
     let mut execute_failed = false;
+    let mut script_error: Option<String> = None;
     let mut result_json = if proactive_denial.is_some() {
         // Do NOT call tool.execute() — the whole point of check-before-serve is
         // that a denied path's content never reaches gait's own code, let alone
@@ -286,6 +287,10 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
     } else {
         match crate::trace::within(span.clone(), tool.execute(args_json, &rec)).await {
             Ok(v) => v,
+            Err(ToolError::Failed { model, error }) => {
+                script_error = Some(error);
+                model
+            }
             Err(e) => {
                 execute_failed = true;
                 serde_json::Value::String(e.model_text(tool.name()))
@@ -440,7 +445,14 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
     // boundary: it archives ordinary values or validates the preallocated file
     // populated by streaming tools, then builds the bounded model preview.
     // Convert serde_json::Value → pbjson_types::Value for that hand→spine hop.
-    let result_proto: pbjson_types::Value = serde_json::from_value(result_json.clone())
+    let caller = crate::turn::tool_failure::caller_of(impulse.output_presentation);
+    let failed = crate::turn::tool_failure::failed_flag(caller);
+    let feedback_result = if script_error.is_some() && failed == Some(true) {
+        serde_json::Value::String(script_error.clone().unwrap_or_default())
+    } else {
+        result_json.clone()
+    };
+    let result_proto: pbjson_types::Value = serde_json::from_value(feedback_result)
         .unwrap_or_else(|e| {
             let _ = std::io::Write::write_fmt(
                 &mut std::io::stderr(),
@@ -463,10 +475,8 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
         final_content,
         whitelist_match_items: vec![],
         sandbox_denied,
-        is_error: if execute_failed {
-            crate::turn::tool_failure::failed_flag(crate::turn::tool_failure::caller_of(
-                impulse.output_presentation,
-            ))
+        is_error: if execute_failed || script_error.is_some() {
+            failed
         } else {
             None
         },

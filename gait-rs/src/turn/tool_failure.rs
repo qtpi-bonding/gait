@@ -1,6 +1,18 @@
 //! Who asked for a tool call, and how its failure is marked on the Feedback.
 
-use crate::types::OutputPresentation;
+use crate::types::{OutputPresentation, ToolError};
+
+/// A tool's outcome as `caller` receives it from an in-process run: the model's own
+/// call reads a `ToolError::Failed` as the result it carries.
+pub(crate) fn for_caller(
+    outcome: Result<serde_json::Value, ToolError>,
+    caller: OutputPresentation,
+) -> Result<serde_json::Value, ToolError> {
+    match (outcome, caller) {
+        (Err(ToolError::Failed { model, .. }), OutputPresentation::ModelPreview) => Ok(model),
+        (outcome, _) => outcome,
+    }
+}
 
 /// The caller an Impulse names. Absent or unknown means the model's own call.
 pub(crate) fn caller_of(wire: i32) -> OutputPresentation {

@@ -187,7 +187,10 @@ pub(super) async fn execute_capability_raw(
         }
     } else {
         (
-            tool.execute(coerced_args.clone(), emitter).await,
+            crate::turn::tool_failure::for_caller(
+                tool.execute(coerced_args.clone(), emitter).await,
+                output_presentation,
+            ),
             None,
             None,
         )

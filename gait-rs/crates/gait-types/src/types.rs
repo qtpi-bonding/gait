@@ -468,6 +468,14 @@ pub enum OutputPresentation {
 /// while `tools::ToolError` keeps resolving via a re-export.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
+    /// The call failed, and the model still reads `model` as its result. A
+    /// code-mode script gets `error` as a thrown error instead (see
+    /// `turn/tool_failure.rs`).
+    #[error("{error}")]
+    Failed {
+        model: serde_json::Value,
+        error: String,
+    },
     /// User-facing error: returned to the model as tool output text.
     #[error("{0}")]
     Execute(String),

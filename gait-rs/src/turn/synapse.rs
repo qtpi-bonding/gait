@@ -89,7 +89,7 @@ impl Synapse for InProcessSynapse {
         &self,
         tool: &dyn Tool,
         args: serde_json::Value,
-        _scope: ScopeRequest,
+        scope: ScopeRequest,
     ) -> Result<
         (
             Result<serde_json::Value, ToolError>,
@@ -101,7 +101,10 @@ impl Synapse for InProcessSynapse {
         ToolError,
     > {
         let buf = Recorder::buffering();
-        let result = tool.execute(args, &buf).await?;
+        let result = crate::turn::tool_failure::for_caller(
+            tool.execute(args, &buf).await,
+            scope.output_presentation,
+        )?;
         Ok((Ok(result), buf.take_buffer(), None, vec![], None))
     }
 }
@@ -297,6 +300,64 @@ mod tests {
                 ..Default::default()
             }
         }
+    }
+
+    struct FailedTool;
+    #[async_trait::async_trait]
+    impl Tool for FailedTool {
+        fn name(&self) -> &str {
+            "failed"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters(&self) -> &serde_json::Value {
+            static P: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            P.get_or_init(|| serde_json::json!({"type":"object"}))
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _rec: &dyn crate::types::Rec,
+        ) -> Result<serde_json::Value, crate::tools::ToolError> {
+            Err(crate::tools::ToolError::Failed {
+                model: serde_json::json!({"output":"seen","exit_code":1}),
+                error: "boom".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn in_process_synapse_presents_failed_outcomes_to_each_caller() {
+        let syn = InProcessSynapse;
+        let (model_result, ..) = syn
+            .fire(
+                &FailedTool,
+                serde_json::json!({}),
+                ScopeRequest {
+                    output_presentation: crate::types::OutputPresentation::ModelPreview,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            model_result.unwrap(),
+            serde_json::json!({"output":"seen","exit_code":1})
+        );
+
+        let script_result = syn
+            .fire(
+                &FailedTool,
+                serde_json::json!({}),
+                ScopeRequest {
+                    output_presentation: crate::types::OutputPresentation::CodemodeFull,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(script_result.to_string(), "boom");
     }
 
     #[tokio::test]
