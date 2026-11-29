@@ -62,6 +62,37 @@ pub fn run_init(gait_dir: &Path) -> std::io::Result<()> {
     scaffold_gait_dir(gait_dir)
 }
 
+/// Append to the `.gitignore` at `path` each of `entries` it lacks, and say
+/// whether it was written. Only a missing file is empty: on any other read
+/// error nothing is written.
+fn merge_gitignore(path: &Path, entries: &[&str]) -> std::io::Result<bool> {
+    let mut content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("read {}: {e}", path.display()),
+            ));
+        }
+    };
+    let mut changed = false;
+    for entry in entries {
+        if !content.lines().any(|line| line.trim() == entry.trim()) {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(entry);
+            content.push('\n');
+            changed = true;
+        }
+    }
+    if changed {
+        std::fs::write(path, content)?;
+    }
+    Ok(changed)
+}
+
 /// Create the empty, editable layer affordances in the gait-dir (idempotent,
 /// never clobbers) and ensure USER.md and sessions/ are gitignored.
 pub(crate) fn scaffold_gait_dir(gait_dir: &Path) -> std::io::Result<()> {
@@ -166,23 +197,8 @@ pub(crate) fn scaffold_gait_dir(gait_dir: &Path) -> std::io::Result<()> {
     }
 
     // .gitignore — merge required entries, no duplicates
-    let gi_path = gait_dir.join(".gitignore");
-    let mut gi = std::fs::read_to_string(&gi_path).unwrap_or_default();
     let required = [".active/", "USER.md", ".gait-ws.lock", "local-runners/"];
-    let mut changed = false;
-    for entry in &required {
-        if !gi.lines().any(|l| l.trim() == *entry) {
-            if !gi.is_empty() && !gi.ends_with('\n') {
-                gi.push('\n');
-            }
-            gi.push_str(entry);
-            gi.push('\n');
-            changed = true;
-        }
-    }
-    if changed {
-        std::fs::write(&gi_path, &gi)?;
-    }
+    merge_gitignore(&gait_dir.join(".gitignore"), &required)?;
 
     Ok(())
 }
@@ -331,15 +347,7 @@ pub fn init(params: InitParams) -> anyhow::Result<InitOutcome> {
     if let Some(repo_root) = &codebase_repo {
         if let Some(line) = gitignore_line_for(repo_root, &gait_dir) {
             let gi_path = repo_root.join(".gitignore");
-            let existing = std::fs::read_to_string(&gi_path).unwrap_or_default();
-            if !existing.lines().any(|l| l.trim() == line.trim()) {
-                let mut out = existing;
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str(&line);
-                out.push('\n');
-                std::fs::write(&gi_path, out).map_err(anyhow::Error::from)?;
+            if merge_gitignore(&gi_path, &[&line]).map_err(anyhow::Error::from)? {
                 gitignored = true;
                 gitignore_line = Some(line.trim().to_string());
                 gitignore_path = Some(gi_path);
