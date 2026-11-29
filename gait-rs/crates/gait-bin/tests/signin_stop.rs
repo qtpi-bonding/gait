@@ -17,6 +17,22 @@ use gait_auth::signin::{SignInSecret, SignInTokens};
 use gait_auth::SubscriptionCredential;
 use serial_test::serial;
 
+fn remove_inherited_env(command: &mut Command) {
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "HTTP_PROXY",
+        "http_proxy",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    ] {
+        command.env_remove(variable);
+    }
+}
+
 struct Proxy {
     port: u16,
     arrived: Receiver<()>,
@@ -100,7 +116,9 @@ impl Run {
         fs::create_dir_all(&code).unwrap();
         fs::set_permissions(&gait_home, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&gd, fs::Permissions::from_mode(0o700)).unwrap();
-        let init_status = Command::new("git")
+        let mut init = Command::new("git");
+        remove_inherited_env(&mut init);
+        let init_status = init
             .args(["init", "-q"])
             .current_dir(&code)
             .env("HOME", &home)
@@ -110,7 +128,9 @@ impl Run {
             .status()
             .unwrap();
         assert!(init_status.success(), "git init failed: {init_status}");
-        let commit_status = Command::new("git")
+        let mut commit = Command::new("git");
+        remove_inherited_env(&mut commit);
+        let commit_status = commit
             .args([
                 "-c",
                 "user.name=t",
@@ -165,6 +185,7 @@ impl Run {
         .unwrap();
         let proxy = Proxy::start();
         let base = |cmd: &mut Command| {
+            remove_inherited_env(cmd);
             cmd.env("HOME", &home)
                 .env("GAIT_HOME", &gait_home)
                 .env("HTTPS_PROXY", format!("http://127.0.0.1:{}", proxy.port))

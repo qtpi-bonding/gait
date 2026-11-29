@@ -1499,12 +1499,14 @@ mod tests {
         let refresh = auth.ensure_fresh(SIGNIN_PROVIDER_ID, &context);
         tokio::pin!(refresh);
         let check_store = async {
+            sleep(Duration::from_millis(100)).await;
             tokio::time::timeout(Duration::from_secs(1), store.lock())
                 .await
                 .expect("store lock should be released")
                 .unwrap();
         };
         tokio::select! {
+            biased;
             _ = &mut refresh => panic!("ensure_fresh must stay pending"),
             _ = check_store => {}
         }

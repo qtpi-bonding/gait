@@ -18,6 +18,22 @@ use gait_auth::SubscriptionCredential;
 use gait_auth::signin::{SignInSecret, SignInTokens};
 use serial_test::serial;
 
+fn remove_inherited_env(command: &mut Command) {
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "HTTP_PROXY",
+        "http_proxy",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+    ] {
+        command.env_remove(variable);
+    }
+}
+
 struct Proxy {
     port: u16,
     arrived: Receiver<()>,
@@ -81,7 +97,9 @@ impl Proxy {
 
 fn git_repo(path: &Path, home: &Path) {
     fs::create_dir_all(path).unwrap();
-    let init_status = Command::new("git")
+    let mut init = Command::new("git");
+    remove_inherited_env(&mut init);
+    let init_status = init
         .args(["init", "-q"])
         .current_dir(path)
         .env("HOME", home)
@@ -91,7 +109,9 @@ fn git_repo(path: &Path, home: &Path) {
         .status()
         .unwrap();
     assert!(init_status.success(), "git init failed: {init_status}");
-    let commit_status = Command::new("git")
+    let mut commit = Command::new("git");
+    remove_inherited_env(&mut commit);
+    let commit_status = commit
         .args([
             "-c",
             "user.name=t",
@@ -184,6 +204,7 @@ impl Run {
         let proxy = Proxy::start();
         let stderr = tmp.path().join("stderr");
         let mut command = Command::new(env!("CARGO_BIN_EXE_gait-acp"));
+        remove_inherited_env(&mut command);
         command
             .env("HOME", &home)
             .env("GAIT_HOME", &gait_home)
@@ -285,10 +306,8 @@ fn start_a_sign_in_refresh(run: &mut Run) -> (String, ChildStdin) {
     let stdout = run.child.stdout.take().unwrap();
     let (line_tx, line_rx) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if let Ok(line) = line {
-                let _ = line_tx.send(line);
-            }
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = line_tx.send(line);
         }
     });
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"protocolVersion":1,"clientCapabilities":{{}}}}}}"#).unwrap();
