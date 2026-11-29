@@ -256,12 +256,8 @@ impl TurnSource for LiveWithSessionUpdates {
 }
 
 /// CLI/REPL/ACP/workflow-supplied overrides layered on top of this crate's
-/// own disk-config resolution (`gait.jsonc`). `None`/empty fields fall back
-/// to the disk-resolved default; `gait-workflow`'s own caller (Task 2 Step
-/// 4) instead resolves every field itself first (its own
-/// `ConfigResolver`/`Overrides` workflow+node layering) and passes the fully
-/// resolved values through here, so for a real DAG node every field below is
-/// effectively already final.
+/// own disk-config resolution (`gait.jsonc`). `None` fields fall back to the
+/// disk-resolved default; `Some` fields are literal caller overrides.
 #[derive(Clone)]
 pub struct TurnProfileOverride {
     pub verified_goal: Option<String>,
@@ -273,7 +269,9 @@ pub struct TurnProfileOverride {
     /// turn. Core persists these through `SessionUpdate`; the caller never
     /// appends them directly.
     pub session_updates: Vec<gait_core::proto::gait::log::v1::event::Body>,
-    pub allow: Vec<String>,
+    /// `None` uses the config allow list; `Some`, including an empty list,
+    /// uses exactly that list.
+    pub allow: Option<Vec<String>>,
     pub deny: Vec<String>,
     pub agent: Option<String>,
     pub max_iter: Option<usize>,
@@ -300,15 +298,11 @@ impl TurnProfileOverride {
     }
 }
 
-/// Resolve the effective allow list. Unlike `resolve_auto`, presence of the
-/// override — not emptiness of its `allow` field — is what decides fallback:
-/// a caller that supplies a `profile` at all speaks for the allow list
-/// *literally*, so an intentionally empty list (a workflow resolved to "no
-/// tools allowed") must never be silently widened back to the disk-config
-/// default (C3 fix — the old code treated `allow.is_empty()` as "unset" and
-/// fell back to `base_allow`, which quietly widened permissions). Only the
-/// total absence of a profile — nothing to say at all — falls back to
-/// `base_allow`.
+/// Resolve the effective allow list. `None` uses the config list, while
+/// `Some` uses the supplied list literally, including when empty. This matters
+/// because an intentionally empty override ("no tools allowed") must never be
+/// widened back to the config's list; presence, not emptiness, decides the
+/// fallback.
 fn resolve_allow(base_allow: Vec<String>, override_allow: Option<&[String]>) -> Vec<String> {
     match override_allow {
         Some(list) => list.to_vec(),
@@ -471,7 +465,7 @@ async fn run_sealed_turn(
     let explicit_inference_override = ov.map(|p| p.explicit_inference_override).unwrap_or(false);
     // C3 fix: see `resolve_allow`'s doc comment — an empty `profile.allow` is
     // preserved literally, not silently widened to `base_allow`.
-    let allow_override = ov.map(|p| p.allow.clone());
+    let allow_override = ov.and_then(|p| p.allow.clone());
     let deny = ov.map(|p| p.deny.clone()).unwrap_or_default();
     let agent_name = ov.and_then(|p| p.agent.clone());
     let max_iter = ov.and_then(|p| p.max_iter);
@@ -725,6 +719,57 @@ mod tests {
         assert_eq!(driver.codebase, PathBuf::from("/tmp/cb"));
     }
 
+    #[test]
+    fn a_profile_without_overrides_uses_the_config() {
+        fn driver() -> SealedTurnDriver {
+            SealedTurnDriver {
+                verified_goal: None,
+                status_block: None,
+                codebase: PathBuf::from("/tmp/cb"),
+                inference_override: None,
+                explicit_inference_override: false,
+                allow_override: None,
+                agent_name: None,
+                result_schema: None,
+                auto: false,
+                sandbox_on: true,
+                cascade_group_arg: None,
+                deny: vec![],
+                max_iter: None,
+                fs_delegate: None,
+                allow_intree: false,
+                last_error: None,
+            }
+        }
+
+        let config = gait_core::config::GaitConfig {
+            inference: Some("configured-inference".into()),
+            allow: vec!["read".into(), "write".into()],
+            ..gait_core::config::GaitConfig::default()
+        };
+        let launch = driver().brain_launch("sess", &config).unwrap();
+        assert_eq!(
+            launch.profile_inputs.inference_override.as_deref(),
+            Some("configured-inference")
+        );
+        assert_eq!(launch.profile_inputs.allow, config.allow);
+
+        let mut empty_allow_driver = driver();
+        empty_allow_driver.allow_override = Some(vec![]);
+        let launch = empty_allow_driver.brain_launch("sess", &config).unwrap();
+        assert!(launch.profile_inputs.allow.is_empty());
+
+        let config_without_inference = gait_core::config::GaitConfig {
+            inference: None,
+            ..config
+        };
+        let err = match driver().brain_launch("sess", &config_without_inference) {
+            Ok(_) => panic!("a config without inference must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("no inference"));
+    }
+
     #[tokio::test]
     async fn brain_launch_carries_injected_fs_delegate() {
         use std::path::Path;
@@ -775,7 +820,7 @@ mod tests {
             inference: None,
             explicit_inference_override: false,
             session_updates: vec![],
-            allow: vec![],
+            allow: Some(vec![]),
             deny: vec![],
             agent: None,
             max_iter: None,
@@ -788,7 +833,7 @@ mod tests {
             inference: None,
             explicit_inference_override: false,
             session_updates: vec![],
-            allow: vec![],
+            allow: Some(vec![]),
             deny: vec![],
             agent: None,
             max_iter: None,
@@ -821,7 +866,7 @@ mod tests {
             inference: None,
             explicit_inference_override: false,
             session_updates: vec![],
-            allow,
+            allow: Some(allow),
             deny: vec![],
             agent: None,
             max_iter: None,
@@ -841,14 +886,14 @@ mod tests {
         let base = vec!["run_workflow".to_string()];
         let empty_override = empty_profile(vec![]);
         assert_eq!(
-            resolve_allow(base.clone(), Some(&empty_override.allow)),
+            resolve_allow(base.clone(), empty_override.allow.as_deref()),
             Vec::<String>::new(),
             "an explicit empty allow list must stay empty"
         );
 
         let non_empty_override = empty_profile(vec!["read".to_string()]);
         assert_eq!(
-            resolve_allow(base.clone(), Some(&non_empty_override.allow)),
+            resolve_allow(base.clone(), non_empty_override.allow.as_deref()),
             vec!["read".to_string()],
             "a non-empty override must still win over the base"
         );

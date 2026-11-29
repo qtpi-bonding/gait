@@ -443,7 +443,7 @@ pub async fn cmd_run(
         // `gait_turn_runner::resolve_allow` takes a `Some(profile)`'s allow
         // list literally (no runner-side widening back to disk config), so
         // this must already be the caller's fully-resolved final list.
-        allow: config.allow.clone(),
+        allow: Some(config.allow.clone()),
         deny: config.deny.clone(),
         agent: args.agent_name.clone(),
         max_iter: config.max_iter,
