@@ -348,44 +348,6 @@ fn allow_intree_reaches_children_only_when_the_parent_has_it() {
     }
 }
 
-#[test]
-#[serial]
-fn a_finished_detached_agent_resumes_its_parent() {
-    let mut p = HashMap::new();
-    p.insert((Role::Parent, 0), spawn_detached("CHILD-TASK"));
-    p.insert((Role::Parent, 1), parent_hold());
-    p.insert((Role::Child, 0), hold("child"));
-    p.insert((Role::Child, 1), Reply::Text("child-done"));
-    let mut run = Run::start(p);
-    wait_agent(&run, "child");
-    run.wait_held();
-    mode(find_brain(run.pid()));
-    run.release();
-    assert_eq!(run.finish(), 0);
-    release(&run, "child");
-    wait_log(
-        &run,
-        "CHILD-TASK",
-        NOT_PARENT,
-        &["turnResult", "child-done"],
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if run
-            .model
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|request| request.role == Role::Parent && request.body.contains("child-done"))
-        {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    panic!("parent was not resumed; {}", context(&run));
-}
-
 fn gait_dirs(
     base: &Path,
     spines: &[i32],

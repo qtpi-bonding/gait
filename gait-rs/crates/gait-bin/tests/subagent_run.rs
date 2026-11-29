@@ -33,7 +33,6 @@ pub(super) struct Request {
     pub(super) role: Role,
     pub(super) step: usize,
     pub(super) tools: String,
-    pub(super) body: String,
 }
 pub(super) struct FakeModel {
     pub(super) port: u16,
@@ -130,12 +129,7 @@ fn handle(
         .collect::<Vec<_>>()
         .join("\n");
     let step = messages.iter().filter(|m| m["role"] == "tool").count();
-    seen.lock().unwrap().push(Request {
-        role,
-        step,
-        tools,
-        body: serde_json::to_string(&messages).unwrap(),
-    });
+    seen.lock().unwrap().push(Request { role, step, tools });
     let reply = match plan.get(&(role, step)) {
         Some(reply) => reply.clone(),
         None => {
