@@ -856,7 +856,7 @@ async fn relay_brain_turn_inner(
                         handlers::reply_feedback(
                             stdin_writer,
                             corr_id,
-                            handlers::error_feedback("the run is stopping; the tool was not run"),
+                            handlers::error_feedback(handlers::STOPPING_MESSAGE),
                         )
                         .await;
                     });

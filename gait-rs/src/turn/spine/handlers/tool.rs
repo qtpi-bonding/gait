@@ -550,6 +550,19 @@ pub async fn run_tool_as_spine(
             let _ = std::fs::remove_dir_all(&jail);
             return error_feedback(&format!("failed to configure hand enrollment: {e}"));
         }
+        // A stop that saw nothing to kill must not be followed by a new process.
+        if group.stop_requested() {
+            if std::fs::remove_dir_all(&jail).is_err() {
+                let rec = crate::diagnostic::DiagRecord::lifecycle(
+                    session_id,
+                    crate::diagnostic::Phase::AwaitFeedback,
+                    crate::diagnostic::PhaseEvent::Error,
+                    "failed to remove tool jail after stop request",
+                );
+                diag.debug(&rec.to_json_line());
+            }
+            return error_feedback(super::STOPPING_MESSAGE);
+        }
         let mut tokio_cmd = TokioCommand::from(std_cmd);
         match tokio_cmd.spawn() {
             Ok(c) => {
@@ -1508,6 +1521,65 @@ mod tests {
         .await;
         let rendered = serde_json::to_string(&feedback.result).unwrap();
         (rendered, read_called, write_called)
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_editor_read_spawns_no_hand() {
+        use std::sync::Arc;
+        let ws = tempfile::tempdir().unwrap();
+        let marker = ws.path().join("marker");
+        let exe = ws.path().join("exe");
+        std::fs::write(&exe, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = ws.path().join("file");
+        std::fs::write(&file, "file").unwrap();
+        std::fs::create_dir_all(crate::session::live::worktree_dir(ws.path(), "s")).unwrap();
+        let group = crate::process::establish(None);
+        struct Fake(std::sync::Arc<dyn crate::process::Containment>);
+        #[async_trait::async_trait]
+        impl crate::embed::FsDelegate for Fake {
+            async fn read_text_file(&self, _path: &Path) -> anyhow::Result<Option<String>> {
+                self.0.stop().unwrap();
+                Ok(Some("hi".into()))
+            }
+            async fn write_text_file(&self, _path: &Path, _content: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+        }
+        let mut args = pbjson_types::Struct::default();
+        args.fields.insert(
+            "file_path".into(),
+            pbjson_types::Value {
+                kind: Some(pbjson_types::value::Kind::StringValue(
+                    file.to_string_lossy().into(),
+                )),
+            },
+        );
+        let impulse = Impulse {
+            tool: "read".into(),
+            args: Some(args),
+            requested: None,
+            prefetch: None,
+            shell_whitelist_patterns: vec![],
+            output_capture_mode: ProtoOutputCaptureMode::Returned as i32,
+            output_presentation: 0,
+        };
+        let feedback = run_tool_as_spine(
+            impulse,
+            &SandboxConfig::default(),
+            ws.path(),
+            ws.path(),
+            "s",
+            false,
+            &exe,
+            group.clone(),
+            Some(Arc::new(Fake(group))),
+        )
+        .await;
+        let result = serde_json::to_string(&feedback.result).unwrap();
+        assert!(result.contains("the run is stopping"));
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

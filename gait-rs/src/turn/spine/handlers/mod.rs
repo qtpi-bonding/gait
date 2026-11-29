@@ -5,6 +5,8 @@ pub mod output;
 pub mod send_message;
 pub mod tool;
 
+pub(super) const STOPPING_MESSAGE: &str = "the run is stopping; the tool was not run";
+
 use crate::proto::gait::sandbox::v1::Feedback;
 
 /// Arguments for `spawn_agent`, deserialized from the Impulse Struct.

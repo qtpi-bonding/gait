@@ -56,6 +56,11 @@ async fn send_with(
         env: child_env(),
         timeout: SEND_TIMEOUT,
     };
+    if ctx.group.stop_requested() {
+        let mut feedback = error_feedback(super::STOPPING_MESSAGE);
+        feedback.is_error = Some(true);
+        return feedback;
+    }
     let audience = config.audience.clone();
     let result = tokio::task::spawn_blocking(move || {
         message_attestation::run_send_message(&input, &signer, &audience, now, &command)
@@ -168,5 +173,31 @@ mod tests {
         .await;
         assert_eq!(fb.is_error, Some(true));
         assert_eq!(result_json(&fb)["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_group_runs_no_send_command() {
+        let ws = tempfile::tempdir().unwrap();
+        let ident = gait_identity::IdentityContext::mint_or_load(&ws.path().join("g")).unwrap();
+        let ctx = super::super::test_ctx(ws.path(), "s1", Some(std::sync::Arc::new(ident)));
+        let marker = ws.path().join("marker");
+        ctx.group.stop().unwrap();
+        let config = crate::send::SendConfig {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(": > '{}'", marker.display()),
+            ],
+            audience: deliverer(),
+        };
+        let fb = send_with(
+            &config,
+            serde_json::json!({"to": ["room:r1"], "body": "hi"}),
+            ctx,
+        )
+        .await;
+        assert!(result_json(&fb).to_string().contains("the run is stopping"));
+        assert!(!marker.exists());
+        assert_eq!(fb.is_error, Some(true));
     }
 }

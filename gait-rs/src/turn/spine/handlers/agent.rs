@@ -209,6 +209,10 @@ pub(crate) async fn handle_spawn_agent(args: SpawnAgentArgs, ctx: TurnCtx) -> Fe
         }
     }
 
+    if ctx.group.stop_requested() {
+        return error_feedback(super::STOPPING_MESSAGE);
+    }
+
     if args.detached {
         // Fire-and-forget peer: break out of the cascade group, don't wait.
         match launch_child(&ctx, &new_id, true, args.inference) {
@@ -403,6 +407,51 @@ mod tests {
             tx_path.exists(),
             "child session log must exist at {tx_path:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_group_launches_no_subagent() {
+        for detached in [false, true] {
+            let ws = tempfile::TempDir::new().unwrap();
+            let (_agent, identity) = agent_identity();
+            crate::test_utils::init_git_repo(ws.path());
+            std::fs::create_dir_all(ws.path().join("inferences/mock")).unwrap();
+            std::fs::write(
+                ws.path().join("inferences/mock/inference.textproto"),
+                "model: \"minimax/MiniMax-M3\"\ncompaction_threshold_tokens: 128000\n",
+            )
+            .unwrap();
+            std::fs::write(
+                ws.path().join("gait.jsonc"),
+                r#"{"inference":"mock","allow":[],"tools":[]}"#,
+            )
+            .unwrap();
+            let marker = ws.path().join("marker");
+            let exe = ws.path().join("marker-exe");
+            std::fs::write(&exe, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut ctx = test_ctx(ws.path(), "parent-stop", Some(identity));
+            ctx.exe = exe;
+            ctx.group.stop().unwrap();
+            let feedback = handle_spawn_agent(
+                SpawnAgentArgs {
+                    task: "do not run".into(),
+                    inference: None,
+                    schema: None,
+                    context_files: None,
+                    detached,
+                },
+                ctx,
+            )
+            .await;
+            let result = serde_json::to_string(&feedback.result).unwrap();
+            assert!(result.contains("the run is stopping"), "{result}");
+            if detached {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            assert!(!marker.exists());
+        }
     }
 
     /// When `spawn_agent` is called with a non-null `schema`, the schema must be
