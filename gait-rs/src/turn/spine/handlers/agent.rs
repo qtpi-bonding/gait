@@ -183,7 +183,7 @@ pub(crate) async fn handle_spawn_agent(
 
     let new_id = crate::session::new_session_id();
 
-    if write_child_session(WriteChildSessionOpts {
+    if let Err(e) = write_child_session(WriteChildSessionOpts {
         gait_dir: &ctx.gait_dir,
         codebase: &ctx.codebase,
         new_id: &new_id,
@@ -193,9 +193,14 @@ pub(crate) async fn handle_spawn_agent(
         inference: args.inference.clone(),
         repos: &ctx.repos,
         identity: ctx.identity.as_deref(),
-    })
-    .is_err()
-    {
+    }) {
+        let facts = coded_error::facts_anyhow(&e);
+        if facts.code == "gait.config.invalid" {
+            return error_feedback(
+                &format!("spawn_agent: failed to create child session: gait.config.invalid: {e}"),
+                caller,
+            );
+        }
         return error_feedback("spawn_agent: failed to create child session", caller);
     }
 
@@ -440,6 +445,66 @@ mod tests {
             tx_path.exists(),
             "child session log must exist at {tx_path:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_agent_with_a_broken_gait_jsonc_is_refused_and_creates_nothing() {
+        for detached in [false, true] {
+            let ws = tempfile::TempDir::new().unwrap();
+            let (_agent, identity) = agent_identity();
+            crate::test_utils::init_git_repo(ws.path());
+            std::fs::write(ws.path().join("gait.jsonc"), r#"{"inference": "#).unwrap();
+            let mut ctx = test_ctx(ws.path(), "parent-broken", Some(identity));
+            ctx.group = Arc::new(crate::process::NoopContainment::new());
+
+            let active = crate::session::live::worktree_dir(ws.path(), "parent-broken")
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let before_dirs = std::fs::read_dir(&active)
+                .ok()
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            let repo = git2::Repository::open(ws.path()).unwrap();
+            let before_refs = repo
+                .references()
+                .unwrap()
+                .filter_map(|reference| reference.ok()?.name().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>();
+
+            let feedback = handle_spawn_agent(
+                SpawnAgentArgs {
+                    task: "must not run".into(),
+                    inference: None,
+                    schema: None,
+                    context_files: None,
+                    detached,
+                },
+                ctx,
+                crate::types::OutputPresentation::ModelPreview,
+            )
+            .await;
+            let serialized = serde_json::to_string(&feedback.result).unwrap();
+            assert!(serialized.contains("gait.config.invalid"), "{serialized}");
+            assert!(serialized.contains("gait.jsonc"), "{serialized}");
+
+            let after_dirs = std::fs::read_dir(&active)
+                .ok()
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(after_dirs, before_dirs);
+            let repo = git2::Repository::open(ws.path()).unwrap();
+            let after_refs = repo
+                .references()
+                .unwrap()
+                .filter_map(|reference| reference.ok()?.name().map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(after_refs, before_refs);
+        }
     }
 
     #[tokio::test]
