@@ -238,6 +238,34 @@ fn stop_requested(signal_slot: Option<&SignalSlot>) -> bool {
     signal_slot.is_some_and(|slot| slot.lock().unwrap().stop_requested)
 }
 
+const CREDENTIAL_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn finish_unless_stopped<T: Send + 'static>(
+    signal_slot: Option<&SignalSlot>,
+    grace: std::time::Duration,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> anyhow::Result<Option<T>> {
+    let Some(signal_slot) = signal_slot else {
+        return Ok(Some(work.await));
+    };
+
+    let mut task = tokio::spawn(work);
+    loop {
+        if stop_requested(Some(signal_slot)) {
+            return match tokio::time::timeout(grace, &mut task).await {
+                Ok(result) => Ok(Some(result.map_err(|error| anyhow::anyhow!(error))?)),
+                Err(_) => Ok(None),
+            };
+        }
+        tokio::select! {
+            result = &mut task => {
+                return Ok(Some(result.map_err(|error| anyhow::anyhow!(error))?));
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+    }
+}
+
 /// State owned exclusively by the relay loop. Handlers never touch it — they
 /// receive `TurnCtx` and return values; only `relay_brain_turn` mutates it.
 struct RelayState {
@@ -540,24 +568,24 @@ async fn relay_brain_turn_inner(
             sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
         );
     }
-    let credential_lease = crate::auth::resolve_credential_lease_result(provider);
-    let credential = match credential_lease {
-        Ok(lease) => prepare_credential(provider, lease).await,
-        Err(error) => {
-            if stop_requested(signal_slot) {
-                return lifecycle::record_stopped_before_brain(
-                    sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
-                );
-            }
-            return Err(error.into());
+    let credential = match crate::auth::resolve_credential_lease_result(provider) {
+        Ok(lease) => {
+            let provider = provider.to_owned();
+            finish_unless_stopped(signal_slot, CREDENTIAL_STOP_GRACE, async move {
+                prepare_credential(&provider, lease).await
+            })
+            .await?
+        }
+        Err(error) => Some(Err(error.into())),
+    };
+    let credential = match credential {
+        Some(credential) if !stop_requested(signal_slot) => credential?,
+        _ => {
+            return lifecycle::record_stopped_before_brain(
+                sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
+            )
         }
     };
-    if stop_requested(signal_slot) {
-        return lifecycle::record_stopped_before_brain(
-            sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
-        );
-    }
-    let credential = credential?;
 
     // ── Spawn brain (enrolled as cascade group leader) ──────────────────────
     let mut child = {
@@ -1148,6 +1176,9 @@ fn running_processes(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
     #[test]
     fn dead_processes_are_not_listed_in_the_status() {
         let dir = tempfile::tempdir().unwrap();
@@ -1169,6 +1200,72 @@ mod tests {
     use crate::proto::envelope::{self, EventScope};
     use crate::proto::events;
     use crate::proto::gait::log::v1::ToolResult;
+
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_slow_work() {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(StopSlot {
+            stop_requested: true,
+            ..Default::default()
+        }));
+        let started = Instant::now();
+        let result = finish_unless_stopped(Some(&slot), Duration::from_millis(100), async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn abandoned_work_still_finishes() {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(StopSlot {
+            stop_requested: true,
+            ..Default::default()
+        }));
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let work_finished = std::sync::Arc::clone(&finished);
+        let result = finish_unless_stopped(Some(&slot), Duration::from_millis(100), async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            work_finished.store(true, Ordering::SeqCst);
+        })
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !finished.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn work_that_finishes_within_the_grace_is_returned() {
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(StopSlot::default()));
+        let stop_slot = std::sync::Arc::clone(&slot);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop_slot.lock().unwrap().stop_requested = true;
+        });
+        let result = finish_unless_stopped(Some(&slot), Duration::from_secs(5), async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            42
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Some(42));
+    }
+
+    #[tokio::test]
+    async fn work_without_a_slot_is_awaited() {
+        let result = finish_unless_stopped(None, Duration::from_millis(1), async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            42
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Some(42));
+    }
 
     fn cancellation_event(
         signal: crate::proto::gait::log::v1::CancellationSignal,
