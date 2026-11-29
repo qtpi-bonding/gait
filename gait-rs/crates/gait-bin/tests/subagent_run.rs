@@ -331,7 +331,7 @@ impl Run {
                 panic!("held model request did not arrive: {e}; {}", self.stderr())
             });
     }
-    fn tool_results(&self, role: Role, step: usize) -> String {
+    pub(super) fn tool_results(&self, role: Role, step: usize) -> String {
         self.model
             .requests
             .lock()
