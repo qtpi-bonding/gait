@@ -163,17 +163,19 @@ impl NerveWriter {
             let mut p = self.pending.lock().await;
             p.insert(signal.corr_id, tx);
         }
-        {
-            let mut w = self.inner.lock().await;
-            write_signal(&mut *w, signal).await?;
-        }
+        self.send_one_way(signal).await?;
         Ok(rx)
     }
 
     /// Write a one-way signal that does NOT expect a reply (e.g. `Append`).
     pub async fn send_one_way(&self, signal: &Signal) -> anyhow::Result<()> {
-        let mut w = self.inner.lock().await;
-        write_signal(&mut *w, signal).await
+        let mut w = self.inner.clone().lock_owned().await;
+        let signal = signal.clone();
+        // A task of its own: a caller dropped mid-send must not leave half a
+        // frame on the pipe. Dropped while waiting for the lock, it sends nothing.
+        tokio::spawn(async move { write_signal(&mut *w, &signal).await })
+            .await
+            .context("nerve writer task")?
     }
 }
 
