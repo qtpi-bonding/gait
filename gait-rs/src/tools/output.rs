@@ -110,7 +110,8 @@ impl Drop for OutputCapture {
     }
 }
 
-/// The one function through which the spine opens a tool output file for reading.
+/// The one function that opens a tool output file for reading, both in the spine
+/// and in the partial-output preview.
 fn open_output(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
@@ -368,14 +369,11 @@ pub(crate) fn failure_with_partial_output(what: &str, path: &Path, max_bytes: us
             max_bytes,
         )
     };
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
+    let (mut file, metadata) = match open_output(path) {
+        Ok(opened) => opened,
         Err(_) => return unreadable(),
     };
-    let bytes = match file.metadata() {
-        Ok(metadata) => metadata.len(),
-        Err(_) => return unreadable(),
-    };
+    let bytes = metadata.len();
     let full = FullOutput {
         path: path.to_path_buf(),
         bytes,
@@ -707,6 +705,38 @@ mod tests {
         let result = failure_with_partial_output("what failed", &path, 400);
         assert!(result.contains("what failed"));
         assert!(result.contains("could not be read"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failure_with_partial_output_does_not_open_a_fifo_or_follow_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("partial.fifo");
+        let fifo_name = fifo.to_string_lossy().into_owned();
+        assert_eq!(
+            unsafe { libc::mkfifo(std::ffi::CString::new(fifo_name).unwrap().as_ptr(), 0o600) },
+            0
+        );
+        let fifo_for_thread = fifo.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(failure_with_partial_output(
+                "what failed",
+                &fifo_for_thread,
+                400,
+            ))
+            .unwrap();
+        });
+        let fifo_result = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(fifo_result.contains("could not be read"));
+
+        let foreign = dir.path().join("foreign.txt");
+        std::fs::write(&foreign, "FOREIGN-CONTENT").unwrap();
+        let link = dir.path().join("partial-link");
+        std::os::unix::fs::symlink(&foreign, &link).unwrap();
+        let link_result = failure_with_partial_output("what failed", &link, 400);
+        assert!(link_result.contains("could not be read"));
+        assert!(!link_result.contains("FOREIGN-CONTENT"));
     }
 
     #[test]

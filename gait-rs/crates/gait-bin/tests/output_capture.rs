@@ -199,6 +199,56 @@ fn a_fifo_spool_file_fails_the_call_without_hanging() {
 
 #[test]
 #[serial]
+fn a_fifo_swapped_before_a_timeout_does_not_hang() {
+    let command = "for d in \"$TMPDIR\"/../../tools/*/; do rm -f \"$d/shell.txt\" 2>/dev/null && mkfifo \"$d/shell.txt\" 2>/dev/null; done; sleep 30";
+    let mut plan = HashMap::new();
+    plan.insert((Role::Parent, 0), shell(command));
+    plan.insert((Role::Parent, 1), Reply::Text("done"));
+    let mut run = Run::start_with_config(plan, "shell_timeout_secs", "2");
+    assert_eq!(
+        run.finish_within(Duration::from_secs(60)),
+        0,
+        "{}",
+        context(&run)
+    );
+    assert!(
+        run.tool_results(Role::Parent, 1)
+            .contains("failed to archive tool output"),
+        "{}",
+        context(&run)
+    );
+}
+
+#[test]
+#[serial]
+fn a_fifo_swapped_before_a_script_timeout_does_not_hang() {
+    let command = "for d in \"$TMPDIR\"/../../tools/*/; do rm -f \"$d/shell.txt\" 2>/dev/null && mkfifo \"$d/shell.txt\" 2>/dev/null; done; sleep 30";
+    let script = format!(
+        "try {{ const result = await gait.gait.shell({{cmd: {}, reason: \"test\"}}); return \"value=\" + JSON.stringify(result); }} catch (error) {{ return \"rejected=\" + String(error); }}",
+        serde_json::to_string(&command).unwrap()
+    );
+    let mut plan = HashMap::new();
+    plan.insert(
+        (Role::Parent, 0),
+        Reply::Tool("code", serde_json::json!({"source": script}).to_string()),
+    );
+    plan.insert((Role::Parent, 1), Reply::Text("done"));
+    let mut run = Run::start_with_config(plan, "shell_timeout_secs", "2");
+    assert_eq!(
+        run.finish_within(Duration::from_secs(60)),
+        0,
+        "{}",
+        context(&run)
+    );
+    let result = run.tool_results(Role::Parent, 1);
+    assert!(
+        result.contains("rejected=") && result.contains("could not be read"),
+        "{result}"
+    );
+}
+
+#[test]
+#[serial]
 fn a_hard_link_to_an_unreadable_file_is_refused() {
     let s = secret();
     let command = format!(
