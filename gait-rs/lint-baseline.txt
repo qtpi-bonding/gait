@@ -118,6 +118,7 @@
 1	src/tools/grep.rs: ratchet.error_to_string: error converted to string
 1	src/tools/list_agents.rs: ratchet.dropped_result: result is discarded
 1	src/tools/ls.rs: ratchet.error_to_string: error converted to string
+1	src/tools/output.rs: ratchet.dropped_result: result is discarded
 3	src/tools/prune.rs: ratchet.error_to_string: error formatted as string
 2	src/tools/read.rs: ratchet.error_to_string: error converted to string
 3	src/tools/shell/mod.rs: ratchet.dropped_result: result is discarded

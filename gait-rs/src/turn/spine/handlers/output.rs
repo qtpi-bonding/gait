@@ -70,25 +70,16 @@ pub(in crate::turn::spine) fn finalize_feedback(
             let capture = match capture {
                 Some(capture) => capture,
                 None => {
-                    match crate::tools::prepare_tool_output_path(gait_dir, session_id, tool_name) {
-                        Ok(path) => match crate::tools::OutputCapture::create(path) {
-                            Ok(capture) => capture,
-                            Err(error) => {
-                                let result = error_with_feedback(
-                                    feedback,
-                                    &format!("failed to prepare tool output: {error}"),
-                                    caller,
-                                );
-                                return result;
-                            }
-                        },
+                    match crate::tools::prepare_tool_output_path(gait_dir, session_id, tool_name)
+                        .and_then(crate::tools::OutputCapture::create)
+                    {
+                        Ok(capture) => capture,
                         Err(error) => {
-                            let result = error_with_feedback(
+                            return error_with_feedback(
                                 feedback,
                                 &format!("failed to prepare tool output: {error}"),
                                 caller,
                             );
-                            return result;
                         }
                     }
                 }

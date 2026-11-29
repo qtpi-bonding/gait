@@ -368,15 +368,9 @@ pub async fn run_tool_as_spine(
     // Create every hand one Gait-owned full-output capture for the shared finalizer.
     // Only a tool declaring `Spool` receives this path or write access to its
     // parent; returned-value tools never see it.
-    let output_path =
-        match crate::tools::prepare_tool_output_path(gait_dir, session_id, &impulse.tool) {
-            Ok(path) => path,
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&jail);
-                return error_feedback(&format!("failed to prepare tool output: {error}"), caller);
-            }
-        };
-    let capture = match crate::tools::OutputCapture::create(output_path) {
+    let capture = match crate::tools::prepare_tool_output_path(gait_dir, session_id, &impulse.tool)
+        .and_then(crate::tools::OutputCapture::create)
+    {
         Ok(capture) => capture,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&jail);
