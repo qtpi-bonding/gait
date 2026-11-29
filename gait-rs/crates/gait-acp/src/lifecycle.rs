@@ -125,7 +125,7 @@ pub fn load_session(
     // Check before lookup so removal cannot finish between lookup and this guard.
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
-            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            &coded_error::into_anyhow(PromptError::SessionBusy(sid.clone())),
             error::LOAD_SESSION,
         ));
     }
@@ -185,7 +185,7 @@ pub fn resume_session(
     }
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
-            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            &coded_error::into_anyhow(PromptError::SessionBusy(sid.clone())),
             error::RESUME_SESSION,
         ));
     }
@@ -282,7 +282,7 @@ pub fn close_session(
     let sid = req.session_id.0.to_string();
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
-            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            &coded_error::into_anyhow(PromptError::SessionBusy(sid.clone())),
             error::CLOSE_SESSION,
         ));
     }
@@ -341,7 +341,7 @@ pub fn delete_session(
     let sid = req.session_id.0.to_string();
     if map.is_closing(&sid) {
         return responder.respond_with_error(error::acp_error(
-            &coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())),
+            &coded_error::into_anyhow(PromptError::SessionBusy(sid.clone())),
             error::DELETE_SESSION,
         ));
     }

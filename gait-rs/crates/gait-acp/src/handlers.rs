@@ -265,7 +265,7 @@ pub fn build_agent_with_attestation(
                         let sid = session_id.0.to_string();
                         // Check before lookup so removal cannot finish between lookup and this guard.
                         if map.is_closing(&sid) {
-                            return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())), error::PROMPT));
+                            return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionBusy(sid.clone())), error::PROMPT));
                         }
                         let Some((gait_dir, codebase)) = map.resolve(&sid) else {
                             return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())), error::PROMPT));
@@ -623,7 +623,7 @@ pub fn build_agent_with_attestation(
                         let session_id = req.session_id.clone();
                         let sid = session_id.0.to_string();
                         if map.is_closing(&sid) {
-                            return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionClosing(sid.clone())), error::SET_SESSION_MODE));
+                            return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionBusy(sid.clone())), error::SET_SESSION_MODE));
                         }
                         let Some((gait_dir, _codebase)) = map.resolve(&sid) else {
                             return responder.respond_with_error(error::acp_error(&coded_error::into_anyhow(PromptError::SessionUnknown(sid.clone())), error::SET_SESSION_MODE));

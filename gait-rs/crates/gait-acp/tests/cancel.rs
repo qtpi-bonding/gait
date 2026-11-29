@@ -242,7 +242,7 @@ async fn a_session_being_deleted_rejects_other_requests() {
                         .and_then(|code| code.as_str())
                         .expect("closing error should contain a string code");
                     assert!(
-                        code.ends_with("session_closing"),
+                        code.ends_with("session_busy"),
                         "unexpected error code: {code}"
                     );
                 }};
@@ -305,7 +305,7 @@ async fn a_session_being_closed_rejects_a_load() {
                 .and_then(|code| code.as_str())
                 .expect("closing error should contain a string code");
             assert!(
-                code.ends_with("session_closing"),
+                code.ends_with("session_busy"),
                 "unexpected error code: {code}"
             );
             drop(prompt);
