@@ -240,11 +240,8 @@ impl Synapse for RelaySynapse {
             .and_then(|v| serde_json::to_value(v).ok())
             .unwrap_or(serde_json::Value::Null);
 
-        // Set only by the CODEMODE_FULL finalizer (see spine/handlers/output.rs)
-        // when it fails — e.g. the archive exceeds the Code Mode output budget.
-        // Every other Feedback (including today's ordinary error_feedback()
-        // calls) leaves this None/false, so the outer ToolCall path's existing
-        // "error text as a normal result" behavior is unchanged.
+        // The spine and hand set it for every failed code-mode call (see
+        // turn/tool_failure.rs).
         if feedback.is_error.unwrap_or(false) {
             let message = result_json
                 .as_str()

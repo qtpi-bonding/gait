@@ -174,7 +174,11 @@ pub(crate) fn read_terminal_result(
 
 /// Spine-side handler for `spawn_agent`: creates the child session (disk writes)
 /// and launches the child process. Returns a `Feedback` with `{session_id}`.
-pub(crate) async fn handle_spawn_agent(args: SpawnAgentArgs, ctx: TurnCtx) -> Feedback {
+pub(crate) async fn handle_spawn_agent(
+    args: SpawnAgentArgs,
+    ctx: TurnCtx,
+    caller: crate::types::OutputPresentation,
+) -> Feedback {
     use crate::tools::spawn_agent::{write_child_session, WriteChildSessionOpts};
 
     let new_id = crate::session::new_session_id();
@@ -192,7 +196,7 @@ pub(crate) async fn handle_spawn_agent(args: SpawnAgentArgs, ctx: TurnCtx) -> Fe
     })
     .is_err()
     {
-        return error_feedback("spawn_agent: failed to create child session");
+        return error_feedback("spawn_agent: failed to create child session", caller);
     }
 
     // Persist per-spawn schema so the child CLI can read it into ProfileInputs.
@@ -220,7 +224,7 @@ pub(crate) async fn handle_spawn_agent(args: SpawnAgentArgs, ctx: TurnCtx) -> Fe
     }
 
     if ctx.group.stop_requested() {
-        return error_feedback(super::STOPPING_MESSAGE);
+        return error_feedback(super::STOPPING_MESSAGE, caller);
     }
 
     if args.detached {
@@ -228,9 +232,14 @@ pub(crate) async fn handle_spawn_agent(args: SpawnAgentArgs, ctx: TurnCtx) -> Fe
         match launch_child(&ctx, &new_id, true, args.inference) {
             Ok(None) => return feedback_result(serde_json::json!({ "session_id": new_id })),
             Ok(Some(_)) => {
-                return error_feedback("spawn_agent: detached launch returned a child handle")
+                return error_feedback(
+                    "spawn_agent: detached launch returned a child handle",
+                    caller,
+                )
             }
-            Err(e) => return error_feedback(&format!("spawn_agent: failed to launch peer: {e}")),
+            Err(e) => {
+                return error_feedback(&format!("spawn_agent: failed to launch peer: {e}"), caller)
+            }
         }
     }
 
@@ -241,11 +250,14 @@ pub(crate) async fn handle_spawn_agent(args: SpawnAgentArgs, ctx: TurnCtx) -> Fe
         (match launch_child(&ctx, &new_id, false, args.inference) {
             Ok(child) => child,
             Err(e) => {
-                return error_feedback(&format!("spawn_agent: failed to launch subagent: {e}"))
+                return error_feedback(
+                    &format!("spawn_agent: failed to launch subagent: {e}"),
+                    caller,
+                )
             }
         })
     else {
-        return error_feedback("spawn_agent: failed to launch subagent");
+        return error_feedback("spawn_agent: failed to launch subagent", caller);
     };
 
     // Drop the group only after reaping; cleanup stays off runtime workers.
@@ -407,6 +419,7 @@ mod tests {
                 detached: true,
             },
             ctx,
+            crate::types::OutputPresentation::ModelPreview,
         )
         .await;
         // result is a proto Struct; extract session_id directly as a StringValue field.
@@ -464,6 +477,7 @@ mod tests {
                     detached,
                 },
                 ctx,
+                crate::types::OutputPresentation::ModelPreview,
             )
             .await;
             let result = serde_json::to_string(&feedback.result).unwrap();
@@ -514,6 +528,7 @@ mod tests {
                 detached: true, // fire-and-forget so we don't need a real binary
             },
             ctx,
+            crate::types::OutputPresentation::ModelPreview,
         )
         .await;
         // Extract the child session id from the returned Feedback.

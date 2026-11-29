@@ -26,6 +26,7 @@ pub(in crate::turn::spine) fn finalize_feedback(
     tool_name: &str,
     preallocated_path: Option<PathBuf>,
     presentation: crate::types::OutputPresentation,
+    caller: crate::types::OutputPresentation,
 ) -> Feedback {
     let original = feedback
         .result
@@ -45,19 +46,25 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     feedback.result = feedback_result(model_value).result;
                     feedback
                 }
-                Err(error) => error_feedback(&format!("failed to archive tool output: {error}")),
+                Err(error) => {
+                    error_feedback(&format!("failed to archive tool output: {error}"), caller)
+                }
             }
         }
         crate::types::OutputPresentation::CodemodeFull => {
+            if feedback.is_error == Some(true) {
+                return feedback;
+            }
             let path = match preallocated_path {
                 Some(path) => path,
                 None => {
                     match crate::tools::prepare_tool_output_path(gait_dir, session_id, tool_name) {
                         Ok(path) => path,
                         Err(error) => {
-                            return error_feedback(&format!(
-                                "failed to prepare tool output: {error}"
-                            ))
+                            return error_feedback(
+                                &format!("failed to prepare tool output: {error}"),
+                                caller,
+                            )
                         }
                     }
                 }
@@ -77,11 +84,7 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     feedback.result = feedback_result(full_value).result;
                     feedback
                 }
-                Err(error) => {
-                    let mut fb = error_feedback(&error.to_string());
-                    fb.is_error = Some(true);
-                    fb
-                }
+                Err(error) => error_feedback(&error.to_string(), caller),
             }
         }
     }
@@ -104,6 +107,7 @@ pub(in crate::turn::spine) fn archive_output_feedback(
         session_id,
         &request.tool,
         None,
+        crate::types::OutputPresentation::ModelPreview,
         crate::types::OutputPresentation::ModelPreview,
     )
 }
@@ -168,6 +172,7 @@ mod tests {
             "shell",
             Some(path.clone()),
             crate::types::OutputPresentation::ModelPreview,
+            crate::types::OutputPresentation::ModelPreview,
         );
         assert_eq!(finalized.denied, Some(denied));
         let model: serde_json::Value = serde_json::to_value(finalized.result.unwrap()).unwrap();
@@ -194,6 +199,7 @@ mod tests {
             "spawn_agent",
             None,
             crate::types::OutputPresentation::ModelPreview,
+            crate::types::OutputPresentation::ModelPreview,
         );
         let model: serde_json::Value = serde_json::to_value(finalized.result.unwrap()).unwrap();
         let full_output =
@@ -216,6 +222,7 @@ mod tests {
             "s-codemode",
             "read",
             None,
+            crate::types::OutputPresentation::CodemodeFull,
             crate::types::OutputPresentation::CodemodeFull,
         );
 
@@ -248,6 +255,7 @@ mod tests {
             "shell",
             None,
             crate::types::OutputPresentation::CodemodeFull,
+            crate::types::OutputPresentation::CodemodeFull,
         );
 
         let value: serde_json::Value = serde_json::to_value(finalized.result.unwrap()).unwrap();
@@ -273,6 +281,7 @@ mod tests {
             "s-codemode",
             "read",
             None,
+            crate::types::OutputPresentation::CodemodeFull,
             crate::types::OutputPresentation::CodemodeFull,
         );
 

@@ -1,5 +1,3 @@
-#![cfg(feature = "code-mode")]
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
