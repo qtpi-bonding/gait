@@ -3,6 +3,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SETTLE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Discover a gait-dir from an ACP `cwd` by pure walk-up. `$GAIT_DIR` is
 /// intentionally NOT consulted (that is `resolve`'s job for the single-cwd CLI):
@@ -46,6 +49,18 @@ pub struct SessionMap(
     Arc<Mutex<()>>,
 );
 
+#[must_use]
+pub struct SettleOnDrop {
+    map: SessionMap,
+    limit: Duration,
+}
+
+impl Drop for SettleOnDrop {
+    fn drop(&mut self) {
+        self.map.settle(self.limit);
+    }
+}
+
 fn join_thread(join: std::thread::JoinHandle<()>) {
     if let Err(error) = join.join() {
         tracing::debug!(?error, "turn/background thread panicked while joining");
@@ -55,6 +70,45 @@ fn join_thread(join: std::thread::JoinHandle<()>) {
 impl SessionMap {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn settle_on_drop(&self) -> SettleOnDrop {
+        SettleOnDrop {
+            map: self.clone(),
+            limit: SETTLE_LIMIT,
+        }
+    }
+
+    fn settle(&self, limit: Duration) {
+        let mut pending = Vec::new();
+        {
+            let mut sessions = self.0.lock().unwrap();
+            for entry in sessions.values_mut() {
+                pending.append(&mut entry.stops);
+            }
+        }
+        pending.append(&mut *self.1.lock().unwrap());
+
+        let deadline = Instant::now() + limit;
+        loop {
+            let mut unfinished = Vec::new();
+            for handle in pending {
+                if handle.is_finished() {
+                    join_thread(handle);
+                } else {
+                    unfinished.push(handle);
+                }
+            }
+            pending = unfinished;
+            if pending.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(threads = pending.len(), "session map settle limit reached");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn track(&self, handle: Option<std::thread::JoinHandle<()>>) {
@@ -608,6 +662,59 @@ mod tests {
 
         map.drain();
         assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn dropping_the_settle_guard_waits_for_stops_and_removals() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "a".into(), PathBuf::from("/g"));
+        map.insert(PathBuf::from("/g"), "b".into(), PathBuf::from("/g"));
+
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_thread = Arc::clone(&stopped);
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            stopped_thread.store(true, Ordering::SeqCst);
+        });
+        map.0.lock().unwrap().get_mut("a").unwrap().stops.push(stop);
+
+        let removed = Arc::new(AtomicBool::new(false));
+        let removed_work = Arc::clone(&removed);
+        let turn = std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_millis(100)));
+        map.set_turn_thread("b", turn);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        map.remove_then(
+            "b",
+            move || {
+                removed_work.store(true, Ordering::SeqCst);
+            },
+            move |_| reply_tx.send(()).unwrap(),
+        );
+
+        drop(map.settle_on_drop());
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(removed.load(Ordering::SeqCst));
+        assert!(reply_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn settle_gives_up_after_the_limit() {
+        let map = SessionMap::new();
+        map.insert(PathBuf::from("/g"), "session".into(), PathBuf::from("/g"));
+        let (release_tx, release_rx) = mpsc::channel();
+        let stop = std::thread::spawn(move || release_rx.recv().unwrap());
+        map.0
+            .lock()
+            .unwrap()
+            .get_mut("session")
+            .unwrap()
+            .stops
+            .push(stop);
+
+        let started = std::time::Instant::now();
+        map.settle(std::time::Duration::from_millis(100));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        release_tx.send(()).unwrap();
     }
 
     #[test]

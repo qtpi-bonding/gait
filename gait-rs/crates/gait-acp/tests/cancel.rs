@@ -370,6 +370,71 @@ async fn drain_stops_all_sessions_together_and_kills_brains_that_ignore_sigterm(
     .expect("connection stays alive");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropping_the_settle_guard_kills_a_cancelled_brain_that_ignores_sigterm() {
+    let (_t, gait_dir, repo) = workspace();
+    std::fs::write(gait_dir.join("mock_ignore_term"), b"").unwrap();
+    write_frames(
+        &gait_dir,
+        0,
+        &[forward_event(gait_core::proto::events::assistant_text(
+            "working".into(),
+        ))],
+    );
+    std::fs::write(gait_dir.join("mock_hang_ms"), "60000").unwrap();
+    let map = SessionMap::new();
+    let (channel, server) = gait_acp::build_agent(map.clone()).into_channel_and_future();
+    tokio::spawn(server);
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        Client.builder().connect_with(channel, async |cx| {
+            let sid = cx
+                .send_request(NewSessionRequest::new(repo.clone()))
+                .block_task()
+                .await?
+                .session_id;
+            let prompt = cx.send_request(PromptRequest::new(sid.clone(), vec!["run".into()]));
+            let _prompt = tokio::spawn(async move { prompt.block_task().await });
+            wait_for_markers(&gait_dir, 1).await;
+            let pid = std::fs::read_dir(&gait_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .find_map(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .strip_prefix("mock_ignoring_term.")
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                })
+                .expect("mock brain marker pid");
+            cx.send_notification(CancelNotification::new(sid.clone()))
+                .unwrap();
+            cx.send_request(ListSessionsRequest::new().cwd(None))
+                .block_task()
+                .await?;
+            tokio::task::spawn_blocking({
+                let map = map.clone();
+                move || drop(map.settle_on_drop())
+            })
+            .await
+            .unwrap();
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next());
+            assert!(
+                state.is_none() || state == Some('Z'),
+                "process {pid} is alive"
+            );
+            Ok(())
+        }),
+    )
+    .await
+    .expect("client run timed out")
+    .expect("connection stays alive");
+}
+
 fn frame(sig: &Signal) -> Vec<u8> {
     let b = sig.encode_to_vec();
     let mut f = vec![1u8];

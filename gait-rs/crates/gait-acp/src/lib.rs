@@ -37,6 +37,8 @@ pub async fn run_with_attestation(
     attestor: Option<std::sync::Arc<attestation::Attestor>>,
 ) -> anyhow::Result<()> {
     let map = SessionMap::new();
+    // Settle stop and deferred close/delete threads even if this future is dropped.
+    let _settle = map.settle_on_drop();
     let result = handlers::build_agent_with_attestation(map.clone(), require_attestation, attestor)
         .connect_to(agent_client_protocol::Stdio::new())
         .await;
