@@ -274,6 +274,7 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
     ))
     .ok();
 
+    let mut execute_failed = false;
     let mut result_json = if proactive_denial.is_some() {
         // Do NOT call tool.execute() — the whole point of check-before-serve is
         // that a denied path's content never reaches gait's own code, let alone
@@ -285,7 +286,10 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
     } else {
         match crate::trace::within(span.clone(), tool.execute(args_json, &rec)).await {
             Ok(v) => v,
-            Err(e) => serde_json::Value::String(e.model_text(tool.name())),
+            Err(e) => {
+                execute_failed = true;
+                serde_json::Value::String(e.model_text(tool.name()))
+            }
         }
     };
 
@@ -459,7 +463,13 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
         final_content,
         whitelist_match_items: vec![],
         sandbox_denied,
-        is_error: None,
+        is_error: if execute_failed {
+            crate::turn::tool_failure::failed_flag(crate::turn::tool_failure::caller_of(
+                impulse.output_presentation,
+            ))
+        } else {
+            None
+        },
     };
     hand_response::Outcome::Feedback(feedback)
 }

@@ -8,6 +8,7 @@ pub mod tool;
 pub(super) const STOPPING_MESSAGE: &str = "the run is stopping; the tool was not run";
 
 use crate::proto::gait::sandbox::v1::Feedback;
+use crate::types::OutputPresentation;
 
 /// Arguments for `spawn_agent`, deserialized from the Impulse Struct.
 pub(super) struct SpawnAgentArgs {
@@ -64,13 +65,8 @@ pub(super) fn feedback_result(value: serde_json::Value) -> Feedback {
     }
 }
 
-/// Build a Feedback carrying a string error result. `is_error` is
-/// deliberately left `None` here — every existing caller of this helper
-/// relies on today's "error text surfaces as an ordinary result" contract
-/// for the outer ToolCall path. Only the CODEMODE_FULL finalizer sets
-/// `is_error: Some(true)` directly (see `spine/handlers/output.rs`), since
-/// that's the one caller that needs a real, unambiguous error outcome.
-pub fn error_feedback(msg: &str) -> Feedback {
+/// Every failed spine answer is built here, so the caller decides the mark.
+pub fn error_feedback(msg: &str, caller: OutputPresentation) -> Feedback {
     Feedback {
         result: Some(pbjson_types::Value {
             kind: Some(pbjson_types::value::Kind::StringValue(msg.to_string())),
@@ -81,7 +77,7 @@ pub fn error_feedback(msg: &str) -> Feedback {
         final_content: None,
         whitelist_match_items: vec![],
         sandbox_denied: None,
-        is_error: None,
+        is_error: crate::turn::tool_failure::failed_flag(caller),
     }
 }
 
@@ -125,6 +121,7 @@ pub(super) fn test_ctx(
 #[cfg(test)]
 mod tests {
     use super::error_feedback;
+    use crate::types::OutputPresentation;
 
     #[test]
     fn hand_response_error_arm_becomes_error_feedback() {
@@ -140,7 +137,10 @@ mod tests {
         let fb = match HandResponse::decode(bytes.as_slice()) {
             Ok(HandResponse {
                 outcome: Some(hand_response::Outcome::Error(e)),
-            }) => error_feedback(&format!("hand error: {}", e.message)),
+            }) => error_feedback(
+                &format!("hand error: {}", e.message),
+                OutputPresentation::ModelPreview,
+            ),
             _ => panic!("expected error arm"),
         };
         let s = fb.result.and_then(|v| match v.kind {
@@ -148,5 +148,17 @@ mod tests {
             _ => None,
         });
         assert_eq!(s.as_deref(), Some("hand error: nope"));
+    }
+
+    #[test]
+    fn only_a_code_mode_caller_gets_a_failure_marked() {
+        assert_eq!(
+            error_feedback("x", OutputPresentation::CodemodeFull).is_error,
+            Some(true)
+        );
+        assert_eq!(
+            error_feedback("x", OutputPresentation::ModelPreview).is_error,
+            None
+        );
     }
 }

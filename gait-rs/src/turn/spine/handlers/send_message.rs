@@ -26,26 +26,31 @@ fn child_env() -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) async fn handle_send_message(input: serde_json::Value, ctx: TurnCtx) -> Feedback {
+pub(crate) async fn handle_send_message(
+    input: serde_json::Value,
+    ctx: TurnCtx,
+    caller: crate::types::OutputPresentation,
+) -> Feedback {
     let Some(config) = crate::send::config() else {
-        return error_feedback("send_message: not configured");
+        return error_feedback("send_message: not configured", caller);
     };
-    send_with(config, input, ctx).await
+    send_with(config, input, ctx, caller).await
 }
 
 async fn send_with(
     config: &crate::send::SendConfig,
     input: serde_json::Value,
     ctx: TurnCtx,
+    caller: crate::types::OutputPresentation,
 ) -> Feedback {
     let Some(identity) = ctx.identity.clone() else {
-        return error_feedback("send_message: no agent identity configured");
+        return error_feedback("send_message: no agent identity configured", caller);
     };
     let now = identity_crypto::now_unix();
     let (session, device_delegation) =
         match gait_identity::device_session(&identity, SESSION_TTL_SECS, now) {
             Ok(pair) => pair,
-            Err(error) => return error_feedback(&format!("send_message: {error:#}")),
+            Err(error) => return error_feedback(&format!("send_message: {error:#}"), caller),
         };
     let signer = message_attestation::ReplySigner::Keyed {
         session: std::sync::Arc::new(session),
@@ -57,7 +62,7 @@ async fn send_with(
         timeout: SEND_TIMEOUT,
     };
     if ctx.group.stop_requested() {
-        let mut feedback = error_feedback(super::STOPPING_MESSAGE);
+        let mut feedback = error_feedback(super::STOPPING_MESSAGE, caller);
         feedback.is_error = Some(true);
         return feedback;
     }
@@ -74,7 +79,7 @@ async fn send_with(
             }
             feedback
         }
-        Err(_) => error_feedback("send_message: the send task failed"),
+        Err(_) => error_feedback("send_message: the send task failed", caller),
     }
 }
 
@@ -101,7 +106,12 @@ mod tests {
     async fn unconfigured_send_is_an_error_feedback() {
         let ws = tempfile::tempdir().unwrap();
         let ctx = super::super::test_ctx(ws.path(), "s1", None);
-        let fb = handle_send_message(serde_json::json!({"to": ["room:r"], "body": "x"}), ctx).await;
+        let fb = handle_send_message(
+            serde_json::json!({"to": ["room:r"], "body": "x"}),
+            ctx,
+            crate::types::OutputPresentation::ModelPreview,
+        )
+        .await;
         assert!(fb.result.is_some());
     }
 
@@ -140,6 +150,7 @@ mod tests {
             &config,
             serde_json::json!({"to": ["room:r1"], "body": "hi"}),
             ctx,
+            crate::types::OutputPresentation::ModelPreview,
         )
         .await;
         let json = result_json(&fb);
@@ -169,6 +180,7 @@ mod tests {
             &config,
             serde_json::json!({"to": ["room:r1"], "body": "hi"}),
             ctx,
+            crate::types::OutputPresentation::ModelPreview,
         )
         .await;
         assert_eq!(fb.is_error, Some(true));
@@ -194,6 +206,7 @@ mod tests {
             &config,
             serde_json::json!({"to": ["room:r1"], "body": "hi"}),
             ctx,
+            crate::types::OutputPresentation::ModelPreview,
         )
         .await;
         assert!(result_json(&fb).to_string().contains("the run is stopping"));

@@ -884,13 +884,14 @@ async fn relay_brain_turn_inner(
         let corr_id = signal.corr_id;
         match signal.body {
             Some(signal::Body::Impulse(impulse)) => {
+                let caller = crate::turn::tool_failure::caller_of(impulse.output_presentation);
                 let stdin_writer = Arc::clone(&child_stdin);
                 if stop_requested(signal_slot) || group.stop_requested() {
                     state.inflight.spawn(async move {
                         handlers::reply_feedback(
                             stdin_writer,
                             corr_id,
-                            handlers::error_feedback(handlers::STOPPING_MESSAGE),
+                            handlers::error_feedback(handlers::STOPPING_MESSAGE, caller),
                         )
                         .await;
                     });
@@ -900,7 +901,7 @@ async fn relay_brain_turn_inner(
                     let sid = session_id.to_string();
                     state.inflight.spawn(async move {
                         let args = handlers::agent::parse_spawn_args(&impulse);
-                        let feedback = handlers::agent::handle_spawn_agent(args, ctx).await;
+                        let feedback = handlers::agent::handle_spawn_agent(args, ctx, caller).await;
                         let feedback = handlers::output::finalize_feedback(
                             feedback,
                             &gd,
@@ -908,6 +909,7 @@ async fn relay_brain_turn_inner(
                             "spawn_agent",
                             None,
                             crate::types::OutputPresentation::ModelPreview,
+                            caller,
                         );
                         handlers::reply_feedback(stdin_writer, corr_id, feedback).await;
                     });
@@ -920,7 +922,7 @@ async fn relay_brain_turn_inner(
                     state.inflight.spawn(async move {
                         let input = handlers::send_message::parse_send_input(&impulse);
                         let feedback =
-                            handlers::send_message::handle_send_message(input, ctx).await;
+                            handlers::send_message::handle_send_message(input, ctx, caller).await;
                         let feedback = handlers::output::finalize_feedback(
                             feedback,
                             &gd,
@@ -928,6 +930,7 @@ async fn relay_brain_turn_inner(
                             "send_message",
                             None,
                             crate::types::OutputPresentation::ModelPreview,
+                            caller,
                         );
                         handlers::reply_feedback(stdin_writer, corr_id, feedback).await;
                     });

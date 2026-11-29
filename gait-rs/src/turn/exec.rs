@@ -181,7 +181,7 @@ pub(super) async fn execute_capability_raw(
                         sd.hint.clone(),
                     ))?;
                 }
-                (Ok(value), denied_item, sandbox_denied_item)
+                (value, denied_item, sandbox_denied_item)
             }
             Err(e) => (Err(e), None, None),
         }
@@ -902,6 +902,88 @@ mod synapse_routing_tests {
             call < cwd && cwd < result,
             "durable event order was not ToolCall -> tool event -> ToolResult"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_relayed_call_still_records_the_hand_events() {
+        use crate::turn::nerve;
+        use gait_proto::gait::sandbox::v1::{signal, Feedback};
+
+        let (brain_read, spine_write_half) = tokio::io::duplex(4096);
+        let (spine_read_half, brain_write) = tokio::io::duplex(4096);
+        let (writer, _handle) = nerve::start_nerve(brain_read, brain_write);
+        tokio::spawn(async move {
+            let mut r = spine_read_half;
+            let mut w = spine_write_half;
+            let sig = nerve::read_signal(&mut r).await.unwrap();
+            let event = |body| {
+                crate::proto::envelope::mint(
+                    body,
+                    None,
+                    crate::proto::envelope::EventScope::Session,
+                )
+            };
+            let canned = gait_proto::gait::sandbox::v1::Signal {
+                corr_id: sig.corr_id,
+                body: Some(signal::Body::Feedback(Feedback {
+                    result: Some(pbjson_types::Value {
+                        kind: Some(pbjson_types::value::Kind::StringValue("boom".into())),
+                    }),
+                    events: vec![event(crate::proto::events::sandbox_applied(
+                        "active",
+                        vec![],
+                        None,
+                    ))],
+                    denied: None,
+                    process: None,
+                    final_content: None,
+                    whitelist_match_items: vec![pb::SandboxWhitelistMatchItem {
+                        tool_name: "touch".into(),
+                        resource: "touch".into(),
+                        dimension: "read".into(),
+                        pattern: "touch".into(),
+                    }],
+                    sandbox_denied: None,
+                    is_error: Some(true),
+                })),
+            };
+            nerve::write_signal(&mut w, &canned).await.unwrap();
+        });
+
+        let recorder = crate::proto::Recorder::buffering();
+        let result = execute_capability_raw(
+            &TouchTool,
+            serde_json::json!({}),
+            &recorder,
+            Some(&writer),
+            crate::types::OutputPresentation::CodemodeFull,
+        )
+        .await;
+        let err = match result {
+            Ok(_) => panic!("failed relayed call unexpectedly succeeded"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("boom"));
+
+        let events = recorder.take_buffer();
+        assert!(events.iter().any(|event| {
+            matches!(
+                event.body,
+                Some(pb::event::Body::Payload(pb::Payload {
+                    kind: Some(pb::payload::Kind::SandboxApplied(_)),
+                    ..
+                }))
+            )
+        }));
+        assert!(events.iter().any(|event| {
+            matches!(
+                event.body,
+                Some(pb::event::Body::Payload(pb::Payload {
+                    kind: Some(pb::payload::Kind::SandboxWhitelistMatch(_)),
+                    ..
+                }))
+            )
+        }));
     }
 
     struct FailingRec;

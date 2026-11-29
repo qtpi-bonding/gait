@@ -331,7 +331,7 @@ impl Run {
                 panic!("held model request did not arrive: {e}; {}", self.stderr())
             });
     }
-    fn tool_results(&self, role: Role, step: usize) -> String {
+    pub(super) fn tool_results(&self, role: Role, step: usize) -> String {
         self.model
             .requests
             .lock()
@@ -342,14 +342,17 @@ impl Run {
             .unwrap_or_default()
     }
     pub(super) fn finish(&mut self) -> i32 {
-        let d = Instant::now() + Duration::from_secs(60);
+        self.finish_within(Duration::from_secs(60))
+    }
+    pub(super) fn finish_within(&mut self, limit: Duration) -> i32 {
+        let d = Instant::now() + limit;
         loop {
             if let Some(s) = self.child.try_wait().unwrap() {
                 return s.code().unwrap_or(-1);
             }
             assert!(
                 Instant::now() < d,
-                "gait did not exit within 60s; stderr:\n{}",
+                "gait did not exit within {limit:?}; stderr:\n{}",
                 self.stderr()
             );
             thread::sleep(Duration::from_millis(100));

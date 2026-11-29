@@ -66,6 +66,7 @@ pub(crate) mod spine;
 mod state;
 mod stream;
 pub(crate) mod synapse;
+pub(crate) mod tool_failure;
 
 use persist::Persistence;
 
