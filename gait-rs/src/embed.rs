@@ -423,14 +423,38 @@ mod cascade {
         /// detached processes survive. The stop is remembered even when no
         /// turn is running. The slot lock is never held while stopping.
         pub fn kill(&self) {
-            let group = {
-                let mut slot = self.0.lock().unwrap();
-                slot.stop_requested = true;
-                slot.group.clone()
-            };
+            let group = self.record_stop();
             if let Some(group) = group {
-                let _ = group.stop();
+                Self::stop_group(group);
             }
+        }
+
+        /// Record the stop and return at once; the caller must join the
+        /// returned thread before the process exits, or the SIGKILL can be
+        /// lost.
+        pub fn kill_in_background(&self) -> Option<std::thread::JoinHandle<()>> {
+            let group = self.record_stop()?;
+            let thread_group = std::sync::Arc::clone(&group);
+            match std::thread::Builder::new()
+                .name("gait-stop".to_owned())
+                .spawn(move || Self::stop_group(thread_group))
+            {
+                Ok(handle) => Some(handle),
+                Err(_) => {
+                    Self::stop_group(group);
+                    None
+                }
+            }
+        }
+
+        fn record_stop(&self) -> Option<std::sync::Arc<dyn crate::process::Containment>> {
+            let mut slot = self.0.lock().unwrap();
+            slot.stop_requested = true;
+            slot.group.clone()
+        }
+
+        fn stop_group(group: std::sync::Arc<dyn crate::process::Containment>) {
+            let _ = group.stop();
         }
     }
 
@@ -618,6 +642,52 @@ mod cascade {
             let status = status.expect("SIGKILL did not arrive within 2 seconds");
             assert!(elapsed <= std::time::Duration::from_secs(2));
             assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn kill_in_background_returns_before_the_grace_and_still_kills() {
+            use std::os::unix::process::ExitStatusExt;
+
+            let handle = CascadeKillHandle::new();
+            let group = crate::process::establish(None);
+            handle.0.lock().unwrap().group = Some(std::sync::Arc::clone(&group));
+            let mode = group.handle().unwrap_or_default();
+            eprintln!(
+                "cascade mode: {}",
+                if mode.starts_with("/sys/fs/cgroup") {
+                    "cgroup"
+                } else {
+                    "process-group"
+                }
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let script = "trap '' TERM; : > \"$READY\"; i=0; while [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done";
+            let mut child = spawn_script(&group, script, &ready, None).unwrap();
+            let ready_ok = wait_ready(&ready);
+            let before_kill = std::time::Instant::now();
+            let stop_thread = handle.kill_in_background();
+            let elapsed = before_kill.elapsed();
+            assert!(ready_ok, "child did not report ready");
+            assert!(elapsed < std::time::Duration::from_millis(150));
+            let stop_thread = stop_thread.expect("background stop thread was not started");
+            stop_thread.join().unwrap();
+
+            let status = wait_child(&mut child, std::time::Duration::from_secs(2));
+            if status.is_none() {
+                kill_and_wait(&mut child);
+            }
+            let status = status.expect("child survived background kill");
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+
+        #[test]
+        fn kill_in_background_without_a_group_records_the_stop() {
+            let handle = CascadeKillHandle::new();
+            assert!(handle.kill_in_background().is_none());
+            assert!(handle.0.lock().unwrap().stop_requested);
         }
 
         #[cfg(target_os = "linux")]
