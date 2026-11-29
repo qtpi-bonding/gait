@@ -1,5 +1,6 @@
 //! Workspace verbs: `link` (write a .gaitref pointer), `init` (scaffold a gait-dir).
 use crate::OpError;
+use anyhow::Context;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -57,7 +58,7 @@ pub struct InitOutcome {
 /// callers that want to initialize a gait-dir without the git init / staging /
 /// commit steps.
 #[doc(hidden)]
-pub fn run_init(gait_dir: &Path) -> std::io::Result<()> {
+pub fn run_init(gait_dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(gait_dir)?;
     scaffold_gait_dir(gait_dir)
 }
@@ -65,16 +66,10 @@ pub fn run_init(gait_dir: &Path) -> std::io::Result<()> {
 /// Append to the `.gitignore` at `path` each of `entries` it lacks, and say
 /// whether it was written. Only a missing file is empty: on any other read
 /// error nothing is written.
-fn merge_gitignore(path: &Path, entries: &[&str]) -> std::io::Result<bool> {
+fn merge_gitignore(path: &Path, entries: &[&str]) -> anyhow::Result<bool> {
     let mut content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!("read {}: {e}", path.display()),
-            ));
-        }
+        read => read.with_context(|| format!("read {}", path.display()))?,
     };
     let mut changed = false;
     for entry in entries {
@@ -95,7 +90,7 @@ fn merge_gitignore(path: &Path, entries: &[&str]) -> std::io::Result<bool> {
 
 /// Create the empty, editable layer affordances in the gait-dir (idempotent,
 /// never clobbers) and ensure USER.md and sessions/ are gitignored.
-pub(crate) fn scaffold_gait_dir(gait_dir: &Path) -> std::io::Result<()> {
+pub(crate) fn scaffold_gait_dir(gait_dir: &Path) -> anyhow::Result<()> {
     // agents/default/ — Phase 4 directory form
     let default_identity_dir = gait_dir.join("agents").join("default");
     std::fs::create_dir_all(&default_identity_dir)?;
@@ -298,7 +293,7 @@ pub fn init(params: InitParams) -> anyhow::Result<InitOutcome> {
         .traces
         .init_workspace(&gait_dir)?;
 
-    scaffold_gait_dir(&gait_dir).map_err(anyhow::Error::from)?;
+    scaffold_gait_dir(&gait_dir)?;
 
     // Stage and initial commit via git2
     let repo = git2::Repository::open(&gait_dir).map_err(anyhow::Error::from)?;
@@ -347,7 +342,7 @@ pub fn init(params: InitParams) -> anyhow::Result<InitOutcome> {
     if let Some(repo_root) = &codebase_repo {
         if let Some(line) = gitignore_line_for(repo_root, &gait_dir) {
             let gi_path = repo_root.join(".gitignore");
-            if merge_gitignore(&gi_path, &[&line]).map_err(anyhow::Error::from)? {
+            if merge_gitignore(&gi_path, &[&line])? {
                 gitignored = true;
                 gitignore_line = Some(line.trim().to_string());
                 gitignore_path = Some(gi_path);

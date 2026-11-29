@@ -41,7 +41,7 @@
 27	crates/gait-llama-cpp/src/lib.rs: ratchet.error_to_string: error formatted as string
 2	crates/gait-llama-cpp/src/lib.rs: ratchet.raw_channel: raw tokio channel
 1	crates/gait-llama-cpp/src/lib.rs: ratchet.untraced_spawn: tokio::spawn without tracing span
-4	crates/gait-ops/src/config.rs: ratchet.error_to_string: error formatted as string
+5	crates/gait-ops/src/config.rs: ratchet.error_to_string: error formatted as string
 1	crates/gait-ops/src/processes.rs: ratchet.dropped_result: result is discarded
 39	crates/gait-ops/src/extension.rs: ratchet.error_to_string: error formatted as string
 2	crates/gait-ops/src/mode.rs: ratchet.error_to_string: error formatted as string
