@@ -372,7 +372,7 @@ mod tests {
         ] {
             let gait_dir = tempfile::tempdir().unwrap();
             let path =
-                crate::tools::prepare_tool_output_path(&gait_dir.path(), "s-detached", "shell")
+                crate::tools::prepare_tool_output_path(gait_dir.path(), "s-detached", "shell")
                     .unwrap();
             let capture = crate::tools::OutputCapture::create(path).unwrap();
             std::fs::remove_file(capture.path()).unwrap();

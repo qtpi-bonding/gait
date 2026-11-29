@@ -221,6 +221,25 @@ fn a_fifo_swapped_before_a_timeout_does_not_hang() {
 
 #[test]
 #[serial]
+fn a_shell_command_that_cannot_start_still_reports_why() {
+    let command = format!(": {}", "x".repeat(200_000));
+    let mut plan = HashMap::new();
+    plan.insert((Role::Parent, 0), shell(&command));
+    plan.insert((Role::Parent, 1), Reply::Text("done"));
+    let mut run = Run::start_in(Path::new("/tmp"), plan);
+    assert_eq!(
+        run.finish_within(Duration::from_secs(90)),
+        0,
+        "{}",
+        context(&run)
+    );
+    let result = run.tool_results(Role::Parent, 1);
+    assert!(result.contains("Argument list too long"), "{result}");
+    assert!(!result.contains("(0 bytes)"), "{result}");
+}
+
+#[test]
+#[serial]
 fn a_fifo_swapped_before_a_script_timeout_does_not_hang() {
     let command = "for d in \"$TMPDIR\"/../../tools/*/; do rm -f \"$d/shell.txt\" 2>/dev/null && mkfifo \"$d/shell.txt\" 2>/dev/null; done; sleep 30";
     let script = format!(

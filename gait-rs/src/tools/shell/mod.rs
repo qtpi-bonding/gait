@@ -275,11 +275,20 @@ impl Tool for ShellTool {
             .env("NO_COLOR", "1");
         crate::process::scope::configure_own_group(&mut cmd);
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut out_file = tokio::fs::File::create(&out_path)
+        // Open before the command can swap the name; truncate only once the command has started.
+        let mut out_file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&out_path)
             .await
             .map_err(|e| crate::tools::ToolError::Internal(e.into()))?;
         let mut child = cmd
             .spawn()
+            .map_err(|e| crate::tools::ToolError::Internal(e.into()))?;
+        out_file
+            .set_len(0)
+            .await
             .map_err(|e| crate::tools::ToolError::Internal(e.into()))?;
         let child_pid = child.id().map(|p| p as i32).unwrap_or(0);
         let scope = crate::process::scope::Scope::from_leader_pid(child_pid);
@@ -464,10 +473,6 @@ impl ShellTool {
             .env("TERM", "dumb")
             .env("NO_COLOR", "1");
         crate::process::scope::configure_own_group(&mut cmd);
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut out_file = tokio::fs::File::create(&out_path)
-            .await
-            .map_err(|e| crate::tools::ToolError::Internal(e.into()))?;
         let mut child = cmd.spawn().map_err(|e| {
             // Spawn error: no exit code
             crate::tools::ToolError::Internal(e.into())
@@ -476,6 +481,10 @@ impl ShellTool {
         let scope = crate::process::scope::Scope::from_leader_pid(child_pid);
         crate::process::scope::set_active(child_pid);
 
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut out_file = tokio::fs::File::create(&out_path)
+            .await
+            .map_err(|e| crate::tools::ToolError::Internal(e.into()))?;
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
