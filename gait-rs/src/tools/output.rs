@@ -415,8 +415,14 @@ pub(crate) fn ensure_archived_model_value(
     session_id: &str,
     tool_name: &str,
 ) -> std::io::Result<(serde_json::Value, FullOutput)> {
-    if let Some(full_output) = full_output_from_value(&original, gait_dir, session_id) {
-        return Ok((original, full_output));
+    let text = original
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| original.as_str());
+    if text.is_some_and(|text| text.len() <= MODEL_TOOL_OUTPUT_MAX_BYTES) {
+        if let Some(full_output) = full_output_from_value(&original, gait_dir, session_id) {
+            return Ok((original, full_output));
+        }
     }
     let path = prepare_tool_output_path(gait_dir, session_id, tool_name)?;
     archive_and_prepare_model_value(original, path)
