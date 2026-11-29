@@ -313,7 +313,7 @@ fn a_missing_gait_jsonc_still_runs_a_workflow_turn_and_a_run_on_defaults() {
 
 #[test]
 #[serial]
-fn a_run_with_a_broken_gait_jsonc_is_refused_with_the_config_code() {
+fn a_run_with_a_broken_gait_jsonc_is_refused_then_works_once_repaired() {
     let f = Fixture::new();
     fs::write(f.gd.join("gait.jsonc"), r#"{ "deny": ["shell:*"], }"#).unwrap();
     let output = f.command([
