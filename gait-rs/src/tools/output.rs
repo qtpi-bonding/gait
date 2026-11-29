@@ -10,6 +10,18 @@ const FULL_OUTPUT_MARKER_PREFIX: &str = "[full output: ";
 const FULL_OUTPUT_ID_PREFIX_CHARS: usize = 8;
 const SECTION_SEPARATOR_BYTES: usize = "\n\n".len();
 
+/// The Code Mode output limit in bytes.
+pub(crate) fn code_mode_max_output_bytes() -> usize {
+    #[cfg(feature = "code-mode")]
+    {
+        gait_codemode::Limits::default().max_output_bytes
+    }
+    #[cfg(not(feature = "code-mode"))]
+    {
+        4 * 1024 * 1024
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FullOutput {
     pub path: PathBuf,
@@ -264,7 +276,9 @@ pub(crate) fn full_output_ref_from_value(
     full_output_ref_from_text(text, gait_dir, session_id)
 }
 
-fn read_full_output_preview(
+/// Read the head, omission marker, and tail using a byte budget for the file
+/// reads. The lossy conversion may expand the resulting text beyond `budget`.
+fn read_full_output_preview_unbounded(
     file: &mut std::fs::File,
     full_output: &FullOutput,
     budget: usize,
@@ -300,19 +314,27 @@ fn read_full_output_preview(
     ))?;
     let mut tail = vec![0; tail_budget];
     file.read_exact(&mut tail)?;
-    let mut preview = format!(
+    Ok(format!(
         "{}{}{}",
         String::from_utf8_lossy(&head),
         marker,
         String::from_utf8_lossy(&tail)
-    );
+    ))
+}
+
+fn read_full_output_preview(
+    file: &mut std::fs::File,
+    full_output: &FullOutput,
+    budget: usize,
+) -> std::io::Result<String> {
+    let mut preview = read_full_output_preview_unbounded(file, full_output, budget)?;
     while preview.len() > budget {
         preview.pop();
     }
     Ok(preview)
 }
 
-fn text_head_tail(text: &str, budget: usize) -> String {
+pub(crate) fn text_head_tail(text: &str, budget: usize) -> String {
     if text.len() <= budget {
         return text.to_string();
     }
@@ -320,6 +342,9 @@ fn text_head_tail(text: &str, budget: usize) -> String {
         "\n... {} bytes omitted ...\n",
         text.len().saturating_sub(budget)
     );
+    if marker.len() >= budget {
+        return marker.chars().take(budget).collect();
+    }
     let retained = budget.saturating_sub(marker.len());
     let mut head_end = retained / 2;
     while head_end > 0 && !text.is_char_boundary(head_end) {
@@ -330,6 +355,50 @@ fn text_head_tail(text: &str, budget: usize) -> String {
         tail_start += 1;
     }
     format!("{}{}{}", &text[..head_end], marker, &text[tail_start..])
+}
+
+/// A script's error for a failed call that left partial output in `path`.
+pub(crate) fn failure_with_partial_output(what: &str, path: &Path, max_bytes: usize) -> String {
+    let unreadable = || {
+        text_head_tail(
+            &format!(
+                "{what}\n[partial output at {} could not be read]",
+                path.display()
+            ),
+            max_bytes,
+        )
+    };
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return unreadable(),
+    };
+    let bytes = match file.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(_) => return unreadable(),
+    };
+    let full = FullOutput {
+        path: path.to_path_buf(),
+        bytes,
+    };
+    let header = format!(
+        "{what}\n[partial output: {} ({} bytes)]\n",
+        path.display(),
+        bytes
+    );
+    let body_budget = max_bytes.saturating_sub(header.len());
+    let mut budget = body_budget;
+    let body = loop {
+        let preview = match read_full_output_preview_unbounded(&mut file, &full, budget) {
+            Ok(preview) => preview,
+            Err(_) => return unreadable(),
+        };
+        if preview.len() <= body_budget || budget == 0 {
+            break preview;
+        }
+        let next_budget = ((budget as u128 * body_budget as u128) / preview.len() as u128) as usize;
+        budget = next_budget.min(budget - 1);
+    };
+    text_head_tail(&(header + &body), max_bytes)
 }
 
 pub(crate) fn model_text_for_inline(text: &str, full_output: &FullOutput) -> String {
@@ -465,8 +534,14 @@ pub(crate) fn ensure_archived_model_value(
     session_id: &str,
     tool_name: &str,
 ) -> std::io::Result<(serde_json::Value, FullOutput)> {
-    if let Some(full_output) = full_output_from_value(&original, gait_dir, session_id) {
-        return Ok((original, full_output));
+    let text = original
+        .get("output")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| original.as_str());
+    if text.is_some_and(|text| text.len() <= MODEL_TOOL_OUTPUT_MAX_BYTES) {
+        if let Some(full_output) = full_output_from_value(&original, gait_dir, session_id) {
+            return Ok((original, full_output));
+        }
     }
     let path = prepare_tool_output_path(gait_dir, session_id, tool_name)?;
     let capture = OutputCapture::create(path)?;
@@ -514,6 +589,124 @@ mod tests {
         assert!(err
             .to_string()
             .contains("exceeds the Code Mode output limit"));
+    }
+
+    #[test]
+    fn failure_with_partial_output_includes_short_file_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let what = "[grep error: bad pattern]";
+        assert_eq!(
+            failure_with_partial_output(what, &path, 400),
+            format!(
+                "{what}\n[partial output: {} (8 bytes)]\none\ntwo\n",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn failure_with_partial_output_bounds_large_and_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.txt");
+        std::fs::write(
+            &path,
+            "FIRST\n".to_owned() + &"middle\n".repeat(100) + "LAST\n",
+        )
+        .unwrap();
+        let result = failure_with_partial_output("what failed", &path, 400);
+        assert!(result.len() <= 400);
+        assert!(result.contains("what failed"));
+        assert!(result.contains(&path.display().to_string()));
+        assert!(result.contains("FIRST"));
+        assert!(result.contains("LAST"));
+        assert!(result.contains("bytes omitted"));
+
+        let invalid = dir.path().join("invalid.txt");
+        std::fs::write(&invalid, vec![0xff; 300]).unwrap();
+        assert!(failure_with_partial_output("what failed", &invalid, 400).len() <= 400);
+    }
+
+    #[test]
+    fn failure_partial_output_keeps_tail_with_invalid_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid-tail.txt");
+        let mut bytes = b"FIRST\n".to_vec();
+        bytes.extend(std::iter::repeat_n(0xff, 10_000));
+        bytes.extend_from_slice(b"\nLAST\n");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let result = failure_with_partial_output("what failed", &path, 400);
+        assert!(result.len() <= 400);
+        assert_eq!(result.matches("bytes omitted").count(), 1);
+        let marker_start = result.find("\n... ").unwrap();
+        let marker_end = result[marker_start + 1..].find("\n").unwrap() + marker_start + 1;
+        let marker = &result[marker_start + 5..marker_end];
+        let omitted = marker
+            .strip_suffix(" bytes omitted ...")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let header_end = result.find(" bytes)]\n").unwrap() + " bytes)]\n".len();
+        let body = format!(
+            "{}{}",
+            &result[header_end..marker_start],
+            &result[marker_end + 1..]
+        );
+        let retained = body
+            .chars()
+            .map(|ch| if ch == '\u{fffd}' { 1 } else { ch.len_utf8() })
+            .sum::<usize>();
+        assert_eq!(retained + omitted, bytes.len());
+        assert!(result.contains("FIRST"));
+        assert!(result.contains("bytes omitted"));
+        assert!(result.ends_with("\nLAST\n"));
+    }
+
+    #[test]
+    fn failure_partial_output_keeps_tail_at_multibyte_cut_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multibyte-tail.txt");
+        let text = format!("FIRST\n{}\nLAST\n", "é".repeat(10_000));
+        std::fs::write(&path, &text).unwrap();
+
+        for limit in [400, 401, 402, 403] {
+            let result = failure_with_partial_output("what failed", &path, limit);
+            assert!(result.len() <= limit);
+            assert_eq!(result.matches("bytes omitted").count(), 1);
+            let marker_start = result.find("\n... ").unwrap();
+            let marker_end = result[marker_start + 1..].find("\n").unwrap() + marker_start + 1;
+            let marker = &result[marker_start + 5..marker_end];
+            let omitted = marker
+                .strip_suffix(" bytes omitted ...")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let header_end = result.find(" bytes)]\n").unwrap() + " bytes)]\n".len();
+            let body = format!(
+                "{}{}",
+                &result[header_end..marker_start],
+                &result[marker_end + 1..]
+            );
+            let retained = body
+                .chars()
+                .map(|ch| if ch == '\u{fffd}' { 1 } else { ch.len_utf8() })
+                .sum::<usize>();
+            assert_eq!(omitted + retained, text.len());
+            assert!(result.contains("FIRST"));
+            assert!(result.contains("bytes omitted"));
+            assert!(result.ends_with("\nLAST\n"));
+        }
+    }
+
+    #[test]
+    fn failure_with_partial_output_reports_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.txt");
+        let result = failure_with_partial_output("what failed", &path, 400);
+        assert!(result.contains("what failed"));
+        assert!(result.contains("could not be read"));
     }
 
     #[test]

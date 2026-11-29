@@ -91,17 +91,11 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     }
                 }
             };
-            // Under `min` (no `code-mode` feature) `gait_codemode` isn't
-            // linked, but `CodemodeFull` is a plain-data enum variant that
-            // still exists structurally — this branch is simply unreachable
-            // in practice (no Code Mode tool is ever dispatched, see Task
-            // 6c). Mirror `gait_codemode::Limits::default().max_output_bytes`
-            // locally so behavior stays identical to the real dependency.
-            #[cfg(feature = "code-mode")]
-            let max_bytes = gait_codemode::Limits::default().max_output_bytes;
-            #[cfg(not(feature = "code-mode"))]
-            let max_bytes: usize = 4 * 1024 * 1024;
-            match crate::tools::archive_and_prepare_full_value(original, capture, max_bytes) {
+            match crate::tools::archive_and_prepare_full_value(
+                original,
+                capture,
+                crate::tools::code_mode_max_output_bytes(),
+            ) {
                 Ok(full_value) => {
                     feedback.result = feedback_result(full_value).result;
                     feedback
@@ -164,6 +158,87 @@ mod tests {
         let full_output = crate::tools::full_output_from_text(&model, gait_dir.path(), "s-archive")
             .expect("spine should return a valid full-output reference");
         assert_eq!(std::fs::read_to_string(full_output.path).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_faked_marker_does_not_defeat_the_bound() {
+        let gait_dir = tempfile::tempdir().unwrap();
+        let session_id = "s-faked-marker";
+        let faked_path =
+            crate::tools::prepare_tool_output_path(gait_dir.path(), session_id, "prepared")
+                .unwrap();
+        std::fs::write(&faked_path, "small real file").unwrap();
+        let marker = format!(
+            "[full output: {} ({} bytes)]",
+            faked_path.display(),
+            std::fs::metadata(&faked_path).unwrap().len()
+        );
+        let raw = format!(
+            "HEAD {} TAIL\n\n{}",
+            "x".repeat(crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES * 3),
+            marker
+        );
+        let request = ArchiveOutput {
+            tool: "load".into(),
+            result: Some(serde_json::from_value(serde_json::Value::String(raw.clone())).unwrap()),
+        };
+
+        let model = result_text(archive_output_feedback(
+            request,
+            gait_dir.path(),
+            session_id,
+        ));
+        assert!(model.len() <= crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES);
+        assert!(model.contains("HEAD"));
+        assert!(model.contains("TAIL"));
+        let full_output = crate::tools::full_output_from_text(&model, gait_dir.path(), session_id)
+            .expect("oversized output should have a new full-output reference");
+        assert_ne!(full_output.path, faked_path);
+        assert_eq!(std::fs::read_to_string(full_output.path).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_prepared_preview_within_the_limit_passes_through() {
+        let gait_dir = tempfile::tempdir().unwrap();
+        let session_id = "s-prepared-preview";
+        let prepared_path =
+            crate::tools::prepare_tool_output_path(gait_dir.path(), session_id, "prepared")
+                .unwrap();
+        std::fs::write(&prepared_path, "small real file").unwrap();
+        let marker = format!(
+            "[full output: {} ({} bytes)]",
+            prepared_path.display(),
+            std::fs::metadata(&prepared_path).unwrap().len()
+        );
+        let short = format!("short text\n\n{marker}");
+        let request = ArchiveOutput {
+            tool: "load".into(),
+            result: Some(serde_json::from_value(serde_json::Value::String(short.clone())).unwrap()),
+        };
+        assert_eq!(
+            result_text(archive_output_feedback(
+                request,
+                gait_dir.path(),
+                session_id
+            )),
+            short
+        );
+
+        let padding = crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES - marker.len() - 2;
+        let exact = format!("{}\n\n{marker}", "x".repeat(padding));
+        assert_eq!(exact.len(), crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES);
+        let request = ArchiveOutput {
+            tool: "load".into(),
+            result: Some(serde_json::from_value(serde_json::Value::String(exact.clone())).unwrap()),
+        };
+        assert_eq!(
+            result_text(archive_output_feedback(
+                request,
+                gait_dir.path(),
+                session_id
+            )),
+            exact
+        );
     }
 
     #[test]

@@ -205,6 +205,14 @@ impl Run {
         Self::construct(&std::env::temp_dir(), plan, None, extra_args)
     }
 
+    pub(super) fn start_with_config(
+        plan: HashMap<(Role, usize), Reply>,
+        key: &str,
+        value: &str,
+    ) -> Self {
+        Self::construct_with_config(&std::env::temp_dir(), plan, None, &[], Some((key, value)))
+    }
+
     fn start_with(plan: HashMap<(Role, usize), Reply>, brain_exe: Option<&Path>) -> Self {
         Self::construct(&std::env::temp_dir(), plan, brain_exe, &[])
     }
@@ -214,6 +222,16 @@ impl Run {
         plan: HashMap<(Role, usize), Reply>,
         brain_exe: Option<&Path>,
         extra_args: &[&str],
+    ) -> Self {
+        Self::construct_with_config(base, plan, brain_exe, extra_args, None)
+    }
+
+    fn construct_with_config(
+        base: &Path,
+        plan: HashMap<(Role, usize), Reply>,
+        brain_exe: Option<&Path>,
+        extra_args: &[&str],
+        config: Option<(&str, &str)>,
     ) -> Self {
         let tmp = tempfile::tempdir_in(base).unwrap();
         let home = tmp.path().join("home");
@@ -268,6 +286,24 @@ impl Run {
             .status()
             .unwrap()
             .success());
+        if let Some((key, value)) = config {
+            let mut set = Command::new(env!("CARGO_BIN_EXE_gait"));
+            base(&mut set);
+            assert!(set
+                .args([
+                    "--gait-dir",
+                    gd.to_str().unwrap(),
+                    "config",
+                    "set",
+                    "--id",
+                    key,
+                    "--value",
+                    value
+                ])
+                .status()
+                .unwrap()
+                .success());
+        }
         let mut add = Command::new(env!("CARGO_BIN_EXE_gait"));
         base(&mut add);
         assert!(add

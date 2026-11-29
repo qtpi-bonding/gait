@@ -45,8 +45,9 @@ pub struct ScopeRequest {
 /// The motor pathway from a decided tool call to a hand: run the tool and return
 /// `{result, events, denied, whitelist_match_items}`. The inner `result` is the
 /// tool's own outcome and the outer error is a transport or protocol failure, so a
-/// failed relayed call keeps its records. `InProcessSynapse` still returns a tool
-/// failure as the outer error and drops its buffered events. Implementations differ
+/// failed relayed call keeps its records. A `ToolError::Failed` from
+/// `InProcessSynapse` is also kept as the inner result for script callers;
+/// other tool failures remain outer errors. Implementations differ
 /// by WHERE the tool runs (in-process, or relayed through the spine to a hand).
 /// Returns `Vec<Event>` (not `Vec<event::Body>`) — Event is serde-derivable via
 /// pbjson, so Phase 2a can pipe the events over the wire directly.
@@ -89,7 +90,7 @@ impl Synapse for InProcessSynapse {
         &self,
         tool: &dyn Tool,
         args: serde_json::Value,
-        _scope: ScopeRequest,
+        scope: ScopeRequest,
     ) -> Result<
         (
             Result<serde_json::Value, ToolError>,
@@ -101,8 +102,15 @@ impl Synapse for InProcessSynapse {
         ToolError,
     > {
         let buf = Recorder::buffering();
-        let result = tool.execute(args, &buf).await?;
-        Ok((Ok(result), buf.take_buffer(), None, vec![], None))
+        let outcome = tool.execute(args, &buf).await;
+        let result = match (outcome, scope.output_presentation) {
+            (
+                Err(failed @ ToolError::Failed { .. }),
+                crate::types::OutputPresentation::CodemodeFull,
+            ) => Err(failed),
+            (outcome, caller) => Ok(crate::turn::tool_failure::for_caller(outcome, caller)?),
+        };
+        Ok((result, buf.take_buffer(), None, vec![], None))
     }
 }
 
@@ -296,6 +304,74 @@ mod tests {
                 reads: true,
                 ..Default::default()
             }
+        }
+    }
+
+    struct FailedTool;
+    #[async_trait::async_trait]
+    impl Tool for FailedTool {
+        fn name(&self) -> &str {
+            "failed"
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters(&self) -> &serde_json::Value {
+            static P: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            P.get_or_init(|| serde_json::json!({"type":"object"}))
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            rec: &dyn crate::types::Rec,
+        ) -> Result<serde_json::Value, crate::tools::ToolError> {
+            rec.record(crate::proto::events::cwd("/failed-tool"))
+                .map_err(crate::tools::ToolError::Internal)?;
+            Err(crate::tools::ToolError::Failed {
+                model: serde_json::json!({"output":"seen","exit_code":1}),
+                error: "boom".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn in_process_synapse_presents_failed_outcomes_to_each_caller() {
+        let syn = InProcessSynapse;
+        let (model_result, model_events, ..) = syn
+            .fire(
+                &FailedTool,
+                serde_json::json!({}),
+                ScopeRequest {
+                    output_presentation: crate::types::OutputPresentation::ModelPreview,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            model_result.unwrap(),
+            serde_json::json!({"output":"seen","exit_code":1})
+        );
+        assert_eq!(model_events.len(), 1);
+
+        let (script_result, script_events, ..) = syn
+            .fire(
+                &FailedTool,
+                serde_json::json!({}),
+                ScopeRequest {
+                    output_presentation: crate::types::OutputPresentation::CodemodeFull,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(script_events.len(), 1);
+        match script_result {
+            Err(crate::tools::ToolError::Failed { error, model }) => {
+                assert_eq!(error, "boom");
+                assert_eq!(model, serde_json::json!({"output":"seen","exit_code":1}));
+            }
+            other => panic!("expected inner failed outcome, got {other:?}"),
         }
     }
 

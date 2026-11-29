@@ -381,7 +381,7 @@ async fn cwd_outside_scope_errors_without_emitting_cwd_event() {
         .with_scope(scope),
     );
 
-    let result = tool
+    let (result, failure_error) = match tool
         .execute(
             serde_json::json!({
                 "cmd": "pwd",
@@ -391,7 +391,11 @@ async fn cwd_outside_scope_errors_without_emitting_cwd_event() {
             &rec,
         )
         .await
-        .unwrap();
+    {
+        Err(crate::tools::ToolError::Failed { model, error }) => (model, error),
+        other => panic!("expected failed tool result, got {other:?}"),
+    };
+    assert!(failure_error.contains("outside sandbox scope"));
     let exit_code = result
         .get("exit_code")
         .and_then(|v| v.as_i64())
@@ -470,7 +474,7 @@ async fn cwd_inside_scope_still_succeeds_and_emits_cwd_event() {
 async fn cwd_nonexistent_errors_without_emitting() {
     let dir = TempDir::new().unwrap();
     let tool = make_tool(&dir);
-    let result = tool
+    let (result, failure_error) = match tool
         .execute(
             serde_json::json!({
                 "cmd": "pwd", "reason": "test", "cwd": "nope"
@@ -478,7 +482,11 @@ async fn cwd_nonexistent_errors_without_emitting() {
             &crate::Recorder::detached(),
         )
         .await
-        .unwrap();
+    {
+        Err(crate::tools::ToolError::Failed { model, error }) => (model, error),
+        other => panic!("expected failed tool result, got {other:?}"),
+    };
+    assert!(failure_error.contains("no such directory"));
     let exit_code = result
         .get("exit_code")
         .and_then(|v| v.as_i64())
@@ -1165,13 +1173,17 @@ async fn times_out_and_nudges_to_detached() {
     let tool = make_tool(&dir);
 
     let start = std::time::Instant::now();
-    let result = tool
+    let (result, failure_error) = match tool
         .execute(
             serde_json::json!({ "cmd": "sleep 30", "reason": "test" }),
             &crate::Recorder::detached(),
         )
         .await
-        .unwrap();
+    {
+        Err(crate::tools::ToolError::Failed { model, error }) => (model, error),
+        other => panic!("expected failed tool result, got {other:?}"),
+    };
+    assert!(failure_error.contains("killed after 1s"));
     let elapsed = start.elapsed();
 
     assert!(
