@@ -295,6 +295,33 @@ mod tests {
         assert_eq!(resumed, expected);
     }
 
+    /// The brain writes to a buffered stdout: a request must reach the spine
+    /// without waiting for a later write to push it out.
+    #[tokio::test]
+    async fn a_registered_request_leaves_a_buffered_writer_at_once() {
+        let (brain_read, _spine_write) = tokio::io::duplex(4096);
+        let (mut spine_read, brain_write) = tokio::io::duplex(4096);
+        let (writer, _handle) = start_nerve(brain_read, tokio::io::BufWriter::new(brain_write));
+
+        let request = Signal {
+            corr_id: writer.alloc_corr_id(),
+            body: Some(signal::Body::Impulse(Impulse {
+                tool: "read".into(),
+                ..Default::default()
+            })),
+        };
+        let _reply = writer.send_and_register(&request).await.unwrap();
+
+        let received = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            read_signal(&mut spine_read),
+        )
+        .await
+        .expect("the request stayed in the writer's buffer")
+        .unwrap();
+        assert_eq!(received, request);
+    }
+
     /// Verify that two responses arriving OUT of order are correctly demuxed by
     /// the reader task via `start_nerve` + `NerveWriter::send_and_register`.
     #[tokio::test]
