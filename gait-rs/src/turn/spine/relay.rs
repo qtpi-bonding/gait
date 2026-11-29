@@ -266,10 +266,20 @@ async fn finish_unless_stopped<T: Send + 'static>(
     let mut task = tokio::spawn(crate::trace::in_current_span(work));
     loop {
         if stop_requested(Some(signal_slot)) {
-            return match tokio::time::timeout(grace, &mut task).await {
-                Ok(result) => Ok(Ok(result?)),
-                Err(_) => Ok(Err(task)),
-            };
+            let refreshes = gait_auth::refresh_gate::RefreshGate::process();
+            tokio::select! {
+                result = &mut task => {
+                    return Ok(Ok(result?));
+                }
+                _ = tokio::time::sleep(grace) => {
+                    return Ok(Err(task));
+                }
+                _ = refreshes.held_drained() => {
+                    // A held task never returns, so waiting out the grace only
+                    // delays the record.
+                    return Ok(Err(task));
+                }
+            }
         }
         tokio::select! {
             result = &mut task => {

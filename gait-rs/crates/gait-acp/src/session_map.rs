@@ -60,6 +60,7 @@ impl Drop for SettleOnDrop {
     fn drop(&mut self) {
         if self.refreshes.close_and_hold() {
             self.refreshes.wait_drained();
+            self.map.track_cancelled_turns();
         }
         self.map.settle(self.limit);
     }
@@ -163,6 +164,20 @@ impl SessionMap {
         handles.retain(|handle| !handle.is_finished());
         if let Some(handle) = handle {
             handles.push(handle);
+        }
+    }
+
+    fn track_cancelled_turns(&self) {
+        let handles = {
+            let mut sessions = self.0.lock().unwrap();
+            sessions
+                .values_mut()
+                .filter(|entry| entry.cancel.is_cancelled())
+                .filter_map(|entry| entry.join.take())
+                .collect::<Vec<_>>()
+        };
+        for handle in handles {
+            self.track(Some(handle));
         }
     }
 

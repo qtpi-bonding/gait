@@ -871,3 +871,36 @@ fn the_settle_limit_does_not_drop_a_sign_in_refresh() {
         "gait-acp did not exit within five seconds of releasing the refresh proxy"
     );
 }
+
+#[test]
+#[serial]
+fn a_cancel_just_before_the_signal_is_recorded() {
+    let mut run = Run::start();
+    let mut client = start_client(&mut run);
+    let session_id = start_a_sign_in_refresh(&mut run, &mut client);
+    let mut stdin = client.stdin;
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"session/cancel","params":{{"sessionId":"{}"}}}}"#,
+        session_id
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    thread::sleep(Duration::from_millis(200));
+    unsafe {
+        libc::kill(run.child.id() as i32, libc::SIGTERM);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        run.child.try_wait().unwrap().is_none(),
+        "gait-acp exited before the held refresh was released"
+    );
+    run.proxy.release.send(()).unwrap();
+    let released = Instant::now();
+    drop(stdin);
+    run.finish(&session_id);
+    assert!(
+        released.elapsed() < Duration::from_millis(1500),
+        "gait-acp did not exit within 1500 ms of releasing the refresh proxy"
+    );
+}
