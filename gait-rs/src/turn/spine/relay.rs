@@ -43,6 +43,17 @@ fn attribute_cancellation(
     }
 }
 
+fn is_cancellation_signal(evt: &crate::proto::gait::log::v1::Event) -> bool {
+    matches!(
+        evt.body.as_ref(),
+        Some(crate::proto::gait::log::v1::event::Body::Payload(payload))
+            if matches!(
+                payload.kind.as_ref(),
+                Some(crate::proto::gait::log::v1::payload::Kind::CancellationSignal(_))
+            )
+    )
+}
+
 #[cfg(feature = "telemetry")]
 fn turn_outcome(
     outcome: crate::proto::gait::sandbox::v1::FinalizedTurnOutcome,
@@ -585,16 +596,25 @@ async fn relay_brain_turn_inner(
                         sink, &git, codebase, session_id, &turn_id, &model, &log, &started,
                     );
                     // The server may already have rotated the refresh token.
-                    if handle.await.is_err() {
-                        diag.debug(
-                            &crate::diagnostic::DiagRecord::lifecycle(
-                                session_id,
-                                crate::diagnostic::Phase::TurnBegin,
-                                crate::diagnostic::PhaseEvent::Error,
-                                "credential refresh task failed after a stop",
-                            )
-                            .to_json_line(),
-                        );
+                    let refreshes = gait_auth::refresh_gate::RefreshGate::process();
+                    tokio::select! {
+                        result = handle => {
+                            if result.is_err() {
+                                diag.debug(
+                                    &crate::diagnostic::DiagRecord::lifecycle(
+                                        session_id,
+                                        crate::diagnostic::Phase::TurnBegin,
+                                        crate::diagnostic::PhaseEvent::Error,
+                                        "credential refresh task failed after a stop",
+                                    )
+                                    .to_json_line(),
+                                );
+                            }
+                        }
+                        _ = refreshes.held_drained() => {
+                            // The host is exiting and holds this refresh; it is saved,
+                            // and the task never returns.
+                        }
                     }
                     return stopped;
                 }
@@ -927,6 +947,14 @@ async fn relay_brain_turn_inner(
             }
             Some(signal::Body::Append(append)) => {
                 if let Some(mut evt) = append.event {
+                    if gait_auth::refresh_gate::RefreshGate::process().is_holding()
+                        && !group.stop_requested()
+                        && is_cancellation_signal(&evt)
+                    {
+                        // The host is exiting, and this brain was signalled along with it.
+                        // Its turn was not asked to stop: leave it retryable.
+                        continue;
+                    }
                     if group.stop_requested() {
                         attribute_cancellation(&mut evt, sink.cancel_cause());
                     }

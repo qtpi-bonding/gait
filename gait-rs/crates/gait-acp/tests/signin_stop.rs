@@ -571,7 +571,21 @@ fn b_clarify_frames() -> Vec<u8> {
 }
 
 fn b_cancelled_on_term_frames() -> Vec<u8> {
-    frame(&Signal {
+    let append = Signal {
+        corr_id: 0,
+        body: Some(signal::Body::Append(Append {
+            event: Some(gait_core::proto::envelope::mint(
+                gait_core::proto::events::cancellation_signal(None),
+                None,
+                gait_core::proto::envelope::EventScope::Step {
+                    run: 0,
+                    turn: 0,
+                    step: 0,
+                },
+            )),
+        })),
+    };
+    let terminated = Signal {
         corr_id: 0,
         body: Some(signal::Body::Terminated(Terminated {
             turn: Some(gait_proto::gait::sandbox::v1::FinalizedTurn {
@@ -581,7 +595,8 @@ fn b_cancelled_on_term_frames() -> Vec<u8> {
             }),
             failed: false,
         })),
-    })
+    };
+    [frame(&append), frame(&terminated)].concat()
 }
 
 fn next_stdout_line(

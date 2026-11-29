@@ -417,6 +417,7 @@ pub(crate) async fn teardown(
     let finalized_cancelled = finalized_turn.as_ref().is_some_and(|turn| {
         turn.outcome == crate::proto::gait::sandbox::v1::FinalizedTurnOutcome::Cancelled as i32
     });
+    let unasked_cancel = finalized_cancelled && !group.stop_requested();
 
     // Bound how long an in-flight tool call (or spawn_agent handler) can keep
     // running after the read loop has already decided the
@@ -451,6 +452,11 @@ pub(crate) async fn teardown(
             ),
             session_id,
         );
+    }
+    if unasked_cancel && gait_auth::refresh_gate::RefreshGate::process().is_holding() {
+        // The host is exiting; a cancel nobody asked this turn for is not
+        // recorded, so redelivery runs it again.
+        std::future::pending::<()>().await;
     }
     // Synthesize a ToolResult for each orphaned ToolCall (brain was killed before
     // it could emit results). Tools that completed already have real results in the
