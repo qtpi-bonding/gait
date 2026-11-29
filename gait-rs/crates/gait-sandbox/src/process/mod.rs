@@ -807,19 +807,43 @@ mod linux {
 
     fn kill_members(dir: &std::path::Path) {
         let self_pid = std::process::id() as i32;
-        for group in cgroup_dirs(dir) {
-            if let Ok(contents) = std::fs::read_to_string(group.join("cgroup.procs")) {
-                for line in contents.lines() {
-                    if let Ok(pid) = line.trim().parse::<i32>() {
-                        if pid > 0 && pid != self_pid {
-                            unsafe {
-                                libc::kill(pid, libc::SIGKILL);
-                            }
-                        }
-                    }
-                }
+        let pids = cgroup_dirs(dir)
+            .into_iter()
+            .flat_map(|group| {
+                std::fs::read_to_string(group.join("cgroup.procs"))
+                    .into_iter()
+                    .flat_map(|contents| {
+                        contents
+                            .lines()
+                            .filter_map(|line| line.trim().parse::<i32>().ok())
+                            .collect::<Vec<_>>()
+                    })
+            })
+            .collect();
+        for pid in kill_order(pids, self_pid) {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
             }
         }
+    }
+
+    fn kill_order(pids: Vec<i32>, self_pid: i32) -> Vec<i32> {
+        let mut order = Vec::with_capacity(pids.len());
+        let mut contains_self = false;
+        for pid in pids {
+            if pid <= 0 {
+                continue;
+            }
+            if pid == self_pid {
+                contains_self = true;
+            } else {
+                order.push(pid);
+            }
+        }
+        if contains_self {
+            order.push(self_pid);
+        }
+        order
     }
 
     fn term_cgroup(dir: &std::path::Path, self_pid: i32) {
@@ -1252,6 +1276,13 @@ mod linux {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        #[test]
+        fn the_kill_fallback_kills_its_own_process_last() {
+            assert_eq!(kill_order(vec![11, 22, 33, 44], 33), vec![11, 22, 44, 33]);
+            assert_eq!(kill_order(vec![11, 22, 44], 33), vec![11, 22, 44]);
+            assert_eq!(kill_order(vec![11, 0, 22], 33), vec![11, 22]);
         }
 
         fn kill_and_wait(child: &mut Child) {

@@ -674,7 +674,7 @@ fn a_parent_killed_during_a_childs_startup_leaves_no_process() {
     let wrapper = wrapper_tmp.path().join("brain-wrapper");
     let mark = wrapper_tmp.path().join("wrapper.pid");
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = run ]; then echo $$ > '{}.tmp'; mv '{}.tmp' '{}'; sleep 2; fi\nexec '{}' \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = run ]; then echo $$ > '{}.tmp'; mv '{}.tmp' '{}'; n=0; while kill -0 \"$PPID\" 2>/dev/null && [ \"$n\" -lt 400 ]; do sleep 0.05; n=$((n+1)); done; fi\nexec '{}' \"$@\"\n",
         mark.display(),
         mark.display(),
         mark.display(),
