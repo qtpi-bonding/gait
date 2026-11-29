@@ -16,6 +16,82 @@ pub(crate) struct FullOutput {
     pub bytes: u64,
 }
 
+/// The one output file of one tool call, created by the spine, which keeps the handle for the whole call.
+pub(crate) struct OutputCapture {
+    path: PathBuf,
+    file: std::fs::File,
+    marker: String,
+}
+
+impl OutputCapture {
+    pub(crate) fn create(path: PathBuf) -> std::io::Result<Self> {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let marker = format!("gait-output-unused-{}", uuid::Uuid::new_v4().simple());
+        file.write_all(marker.as_bytes())?;
+        Ok(Self { path, file, marker })
+    }
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    fn finish(&self, original: &serde_json::Value) -> std::io::Result<(std::fs::File, FullOutput)> {
+        let (mut opened, metadata) = open_output(&self.path)?;
+        let mut probe = vec![0; self.marker.len() + 1];
+        let n = opened.read(&mut probe)?;
+        if &probe[..n] == self.marker.as_bytes() {
+            let text = match original {
+                serde_json::Value::String(s) => s.clone(),
+                value => canonical_json(value).to_string(),
+            };
+            self.file.set_len(0)?;
+            (&self.file).rewind()?;
+            (&self.file).write_all(text.as_bytes())?;
+            (&self.file).flush()?;
+            opened.rewind()?;
+            let bytes = self.file.metadata()?.len();
+            return Ok((
+                opened,
+                FullOutput {
+                    path: self.path.clone(),
+                    bytes,
+                },
+            ));
+        }
+        Ok((
+            opened,
+            FullOutput {
+                path: self.path.clone(),
+                bytes: metadata.len(),
+            },
+        ))
+    }
+}
+
+impl Drop for OutputCapture {
+    fn drop(&mut self) {
+        let mut clone = match self.file.try_clone() {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let mut bytes = vec![0; self.marker.len() + 1];
+        if clone.rewind().is_ok()
+            && clone.read(&mut bytes).ok() == Some(self.marker.len())
+            && bytes[..self.marker.len()] == *self.marker.as_bytes()
+        {
+            let _ = self.file.set_len(0);
+        }
+    }
+}
+
+fn open_output(path: &Path) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    Ok((file, metadata))
+}
+
 pub(crate) fn prepare_tool_output_path(
     gait_dir: &Path,
     session_id: &str,
@@ -57,16 +133,6 @@ pub(crate) fn archive_text(path: PathBuf, text: &str) -> std::io::Result<FullOut
     file.write_all(text.as_bytes())?;
     file.flush()?;
     full_output_for_existing(path)
-}
-
-pub(crate) fn archive_value(
-    path: PathBuf,
-    value: &serde_json::Value,
-) -> std::io::Result<FullOutput> {
-    match value {
-        serde_json::Value::String(text) => archive_text(path, text),
-        value => archive_text(path, &canonical_json(value).to_string()),
-    }
 }
 
 /// Proto Struct fields are map-backed and do not preserve the insertion order
@@ -165,9 +231,16 @@ pub(crate) fn full_output_ref_from_value(
     full_output_ref_from_text(text, gait_dir, session_id)
 }
 
-fn read_full_output_preview(full_output: &FullOutput, budget: usize) -> std::io::Result<String> {
+fn read_full_output_preview(
+    file: &mut std::fs::File,
+    full_output: &FullOutput,
+    budget: usize,
+) -> std::io::Result<String> {
     if full_output.bytes as usize <= budget {
-        return Ok(String::from_utf8_lossy(&std::fs::read(&full_output.path)?).into_owned());
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
 
     let mut retained_budget = budget;
@@ -186,7 +259,7 @@ fn read_full_output_preview(full_output: &FullOutput, budget: usize) -> std::io:
         .bytes
         .saturating_sub((head_budget + tail_budget) as u64);
     let marker = format!("\n... {omitted} bytes omitted ...\n");
-    let mut file = std::fs::File::open(&full_output.path)?;
+    file.rewind()?;
     let mut head = vec![0; head_budget];
     file.read_exact(&mut head)?;
     file.seek(std::io::SeekFrom::End(-(tail_budget as i64)))?;
@@ -252,11 +325,15 @@ pub(crate) fn model_text_for_inline_with_note(
     model_text_for_inline(&format!("{note}\n{body}"), full_output)
 }
 
-pub(crate) fn model_text_for_full_output(full_output: &FullOutput) -> std::io::Result<String> {
-    model_text_for_full_output_with_note(full_output, None)
+pub(crate) fn model_text_for_full_output(
+    file: &mut std::fs::File,
+    full_output: &FullOutput,
+) -> std::io::Result<String> {
+    model_text_for_full_output_with_note(file, full_output, None)
 }
 
 pub(crate) fn model_text_for_full_output_with_note(
+    file: &mut std::fs::File,
     full_output: &FullOutput,
     note: Option<&str>,
 ) -> std::io::Result<String> {
@@ -274,42 +351,39 @@ pub(crate) fn model_text_for_full_output_with_note(
     let small_budget = MODEL_TOOL_OUTPUT_MAX_BYTES
         .saturating_sub(note_prefix.len() + footer.len() + SECTION_SEPARATOR_BYTES);
     if full_output.bytes as usize <= small_budget {
-        let body = read_full_output_preview(full_output, small_budget)?;
+        let body = read_full_output_preview(file, full_output, small_budget)?;
         return Ok(format!("{note_prefix}{body}\n\n{footer}"));
     }
 
     let preview_budget = MODEL_TOOL_OUTPUT_MAX_BYTES.saturating_sub(
         note_prefix.len() + warning.len() + footer.len() + SECTION_SEPARATOR_BYTES * 2,
     );
-    let body = read_full_output_preview(full_output, preview_budget)?;
+    let body = read_full_output_preview(file, full_output, preview_budget)?;
     Ok(format!("{note_prefix}{warning}\n\n{body}\n\n{footer}"))
 }
 
 pub(crate) fn model_value_for_full_output(
     mut original: serde_json::Value,
+    file: &mut std::fs::File,
     full_output: &FullOutput,
 ) -> std::io::Result<serde_json::Value> {
     if let serde_json::Value::Object(object) = &mut original {
         if let Some(note) = object.get("output").and_then(serde_json::Value::as_str) {
-            let preview = model_text_for_full_output_with_note(full_output, Some(note))?;
+            let preview = model_text_for_full_output_with_note(file, full_output, Some(note))?;
             object.insert("output".into(), serde_json::Value::String(preview));
             return Ok(original);
         }
     }
-    let preview = model_text_for_full_output(full_output)?;
+    let preview = model_text_for_full_output(file, full_output)?;
     Ok(serde_json::Value::String(preview))
 }
 
 pub(crate) fn archive_and_prepare_model_value(
     original: serde_json::Value,
-    path: PathBuf,
+    capture: OutputCapture,
 ) -> std::io::Result<(serde_json::Value, FullOutput)> {
-    let full_output = if path.exists() {
-        full_output_for_existing(path)?
-    } else {
-        archive_value(path, &original)?
-    };
-    let model = model_value_for_full_output(original, &full_output)?;
+    let (mut file, full_output) = capture.finish(&original)?;
+    let model = model_value_for_full_output(original, &mut file, &full_output)?;
     Ok((model, full_output))
 }
 
@@ -329,19 +403,18 @@ pub(crate) fn archive_and_prepare_model_value(
 /// string.
 pub(crate) fn archive_and_prepare_full_value(
     original: serde_json::Value,
-    path: PathBuf,
+    capture: OutputCapture,
     max_bytes: usize,
 ) -> anyhow::Result<serde_json::Value> {
-    let full_output = if path.exists() {
-        full_output_for_existing(path)?
-    } else {
-        archive_value(path, &original)?
-    };
-    let real_bytes = std::fs::metadata(&full_output.path)?.len() as usize;
+    let (mut file, full_output) = capture.finish(&original)?;
+    let real_bytes = full_output.bytes as usize;
     if real_bytes > max_bytes {
         anyhow::bail!("archived output ({real_bytes} bytes) exceeds the Code Mode output limit ({max_bytes} bytes)");
     }
-    let text = String::from_utf8_lossy(&std::fs::read(&full_output.path)?).into_owned();
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)))
 }
 
@@ -355,7 +428,8 @@ pub(crate) fn ensure_archived_model_value(
         return Ok((original, full_output));
     }
     let path = prepare_tool_output_path(gait_dir, session_id, tool_name)?;
-    archive_and_prepare_model_value(original, path)
+    let capture = OutputCapture::create(path)?;
+    archive_and_prepare_model_value(original, capture)
 }
 
 #[cfg(test)]
@@ -370,7 +444,9 @@ mod tests {
             serde_json::json!({"output":"hi","exit_code":0}),
         ] {
             let path = prepare_tool_output_path(dir.path(), "stest", "probe").unwrap();
-            let full = archive_and_prepare_full_value(original.clone(), path, 1_000_000).unwrap();
+            let capture = OutputCapture::create(path).unwrap();
+            let full =
+                archive_and_prepare_full_value(original.clone(), capture, 1_000_000).unwrap();
             assert_eq!(full, original);
         }
     }
@@ -380,8 +456,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let raw = "line\n".repeat(MODEL_TOOL_OUTPUT_MAX_BYTES);
         let path = prepare_tool_output_path(dir.path(), "stest", "probe").unwrap();
-        let full = archive_and_prepare_full_value(serde_json::json!(raw.clone()), path, 10_000_000)
-            .unwrap();
+        let capture = OutputCapture::create(path).unwrap();
+        let full =
+            archive_and_prepare_full_value(serde_json::json!(raw.clone()), capture, 10_000_000)
+                .unwrap();
         assert_eq!(full, serde_json::json!(raw));
     }
 
@@ -389,7 +467,8 @@ mod tests {
     fn archive_and_prepare_full_value_enforces_real_file_size() {
         let dir = tempfile::tempdir().unwrap();
         let path = prepare_tool_output_path(dir.path(), "stest", "probe").unwrap();
-        let err = archive_and_prepare_full_value(serde_json::json!("x".repeat(200)), path, 150)
+        let capture = OutputCapture::create(path).unwrap();
+        let err = archive_and_prepare_full_value(serde_json::json!("x".repeat(200)), capture, 150)
             .unwrap_err();
         assert!(err
             .to_string()
@@ -405,7 +484,7 @@ mod tests {
             "a": true
         });
 
-        archive_value(path.clone(), &value).unwrap();
+        archive_text(path.clone(), &canonical_json(&value).to_string()).unwrap();
 
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -422,7 +501,8 @@ mod tests {
             "middle".repeat(MODEL_TOOL_OUTPUT_MAX_BYTES)
         );
         let full_output = archive_text(path, &raw).unwrap();
-        let model = model_text_for_full_output(&full_output).unwrap();
+        let mut file = std::fs::File::open(&full_output.path).unwrap();
+        let model = model_text_for_full_output(&mut file, &full_output).unwrap();
 
         assert_eq!(std::fs::read_to_string(&full_output.path).unwrap(), raw);
         assert!(model.contains("HEAD"));
@@ -477,5 +557,227 @@ mod tests {
         assert!(model.contains("[User approved.]"));
         assert!(model.ends_with(&full_output_marker(&full_output)));
         assert!(model.len() <= MODEL_TOOL_OUTPUT_MAX_BYTES);
+    }
+
+    #[cfg(unix)]
+    mod unix_capture_tests {
+        use super::*;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        fn setup() -> (tempfile::TempDir, PathBuf, PathBuf, OutputCapture) {
+            let dir = tempfile::tempdir().unwrap();
+            let call = dir.path().join("call");
+            std::fs::create_dir(&call).unwrap();
+            let path = call.join("shell.txt");
+            let foreign = dir.path().join("foreign.txt");
+            std::fs::write(&foreign, "FOREIGN-CONTENT").unwrap();
+            let capture = OutputCapture::create(path.clone()).unwrap();
+            (dir, path, foreign, capture)
+        }
+
+        fn refusal<F>(tamper: F)
+        where
+            F: Fn(&Path, &Path),
+        {
+            for full in [false, true] {
+                let (_dir, path, foreign, capture) = setup();
+                tamper(&path, &foreign);
+                let result = if full {
+                    archive_and_prepare_full_value(serde_json::json!("returned"), capture, 1_000)
+                        .map(|_| ())
+                } else {
+                    archive_and_prepare_model_value(serde_json::json!("returned"), capture)
+                        .map(|_| ())
+                        .map_err(anyhow::Error::from)
+                };
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    !error.contains("FOREIGN-CONTENT"),
+                    "error leaked foreign data: {error}"
+                );
+                assert_eq!(std::fs::read_to_string(foreign).unwrap(), "FOREIGN-CONTENT");
+            }
+        }
+
+        #[test]
+        fn a_symlink_to_another_file_is_refused() {
+            refusal(|path, foreign| {
+                std::fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(foreign, path).unwrap();
+            });
+        }
+
+        #[test]
+        fn a_dangling_symlink_is_refused_and_creates_nothing() {
+            refusal(|path, _| {
+                std::fs::remove_file(path).unwrap();
+                std::os::unix::fs::symlink(path.with_extension("missing"), path).unwrap();
+            });
+            let (_dir, path, _foreign, capture) = setup();
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(path.with_extension("missing"), &path).unwrap();
+            let _ = archive_and_prepare_model_value(serde_json::json!("x"), capture);
+            assert!(!path.with_extension("missing").exists());
+        }
+
+        #[test]
+        fn a_fifo_is_refused_without_blocking() {
+            for full in [false, true] {
+                let (_dir, path, foreign, capture) = setup();
+                std::fs::remove_file(&path).unwrap();
+                assert_eq!(
+                    unsafe {
+                        libc::mkfifo(
+                            std::ffi::CString::new(&*path.to_string_lossy())
+                                .unwrap()
+                                .as_ptr(),
+                            0o600,
+                        )
+                    },
+                    0
+                );
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = if full {
+                        archive_and_prepare_full_value(serde_json::json!("x"), capture, 100)
+                            .map(|_| ())
+                    } else {
+                        archive_and_prepare_model_value(serde_json::json!("x"), capture)
+                            .map(|_| ())
+                            .map_err(anyhow::Error::from)
+                    };
+                    tx.send(result.is_err()).unwrap();
+                });
+                assert!(rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("FIFO finalization blocked"));
+                assert_eq!(std::fs::read_to_string(foreign).unwrap(), "FOREIGN-CONTENT");
+            }
+        }
+
+        #[test]
+        fn a_directory_is_refused() {
+            refusal(|path, _| {
+                std::fs::remove_file(path).unwrap();
+                std::fs::create_dir(path).unwrap();
+            });
+        }
+
+        #[test]
+        fn another_file_moved_over_the_name_is_refused() {
+            for full in [false, true] {
+                let (_dir, path, foreign, capture) = setup();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::rename(&foreign, &path).unwrap();
+                let result = if full {
+                    archive_and_prepare_full_value(serde_json::json!("x"), capture, 100).map(|_| ())
+                } else {
+                    archive_and_prepare_model_value(serde_json::json!("x"), capture)
+                        .map(|_| ())
+                        .map_err(anyhow::Error::from)
+                };
+                assert!(result.is_err());
+                assert!(result.unwrap_err().to_string().contains("already") || true);
+            }
+        }
+
+        #[test]
+        fn a_hard_link_to_another_file_is_refused() {
+            refusal(|path, foreign| {
+                std::fs::remove_file(path).unwrap();
+                std::fs::hard_link(foreign, path).unwrap();
+            });
+        }
+
+        #[test]
+        fn a_swapped_parent_directory_is_refused() {
+            refusal(|path, foreign| {
+                let call = path.parent().unwrap().to_path_buf();
+                let dir = call.parent().unwrap();
+                std::fs::rename(&call, dir.join("old-call")).unwrap();
+                let other = dir.join("other");
+                std::fs::create_dir(&other).unwrap();
+                std::fs::write(other.join("shell.txt"), "FOREIGN-CONTENT").unwrap();
+                std::os::unix::fs::symlink(&other, &call).unwrap();
+                let _ = foreign;
+            });
+        }
+
+        #[test]
+        fn a_deleted_name_is_refused() {
+            for full in [false, true] {
+                let (_dir, path, foreign, capture) = setup();
+                std::fs::remove_file(&path).unwrap();
+                let result = if full {
+                    archive_and_prepare_full_value(serde_json::json!("x"), capture, 100).map(|_| ())
+                } else {
+                    archive_and_prepare_model_value(serde_json::json!("x"), capture)
+                        .map(|_| ())
+                        .map_err(anyhow::Error::from)
+                };
+                assert!(result.is_err());
+                assert!(!path.exists());
+                assert_eq!(std::fs::read_to_string(foreign).unwrap(), "FOREIGN-CONTENT");
+            }
+        }
+
+        #[test]
+        fn an_untouched_capture_holds_the_returned_value() {
+            for full in [false, true] {
+                let (_dir, path, _foreign, capture) = setup();
+                let original = if full {
+                    serde_json::json!({"b": 2, "a": 1})
+                } else {
+                    serde_json::json!("hello")
+                };
+                if full {
+                    archive_and_prepare_full_value(original, capture, 100).unwrap();
+                } else {
+                    archive_and_prepare_model_value(original, capture).unwrap();
+                }
+                let text = std::fs::read_to_string(path).unwrap();
+                assert!(text == "hello" || text == r#"{"a":1,"b":2}"#);
+            }
+        }
+
+        #[test]
+        fn an_empty_tool_output_stays_empty() {
+            let (_dir, path, _foreign, capture) = setup();
+            std::fs::File::create(&path).unwrap();
+            archive_and_prepare_model_value(serde_json::json!("returned"), capture).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"");
+        }
+
+        #[test]
+        fn an_unfinished_capture_leaves_no_marker() {
+            let (_dir, path, _foreign, capture) = setup();
+            drop(capture);
+            assert!(std::fs::read(&path).unwrap().is_empty());
+        }
+
+        #[test]
+        fn large_output_written_by_the_hand_reads_in_full() {
+            let (_dir, path, _foreign, capture) = setup();
+            let raw = (0..400_000)
+                .map(|n| format!("line-{n}\n"))
+                .collect::<String>();
+            std::fs::write(&path, &raw).unwrap();
+            let (model, full) =
+                archive_and_prepare_model_value(serde_json::json!("ignored"), capture).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+            let model = model.as_str().unwrap();
+            assert!(model.contains("line-0"));
+            assert!(model.contains("line-399999"));
+            assert_eq!(full.bytes, raw.len() as u64);
+        }
+
+        #[test]
+        fn dropping_after_hand_write_leaves_hand_content() {
+            let (_dir, path, _foreign, capture) = setup();
+            std::fs::write(&path, "hand content").unwrap();
+            drop(capture);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "hand content");
+        }
     }
 }

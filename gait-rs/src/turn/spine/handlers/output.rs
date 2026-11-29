@@ -5,14 +5,12 @@
 //! Both paths arrive here, where the spine preserves the complete result and
 //! applies the one shared model-facing bound.
 
-use std::path::PathBuf;
-
 use crate::proto::gait::sandbox::v1::{ArchiveOutput, Feedback};
 
 use super::{error_feedback, feedback_result};
 
 /// Finalize a successful tool result while preserving all Feedback sidebands.
-/// `preallocated_path` is supplied for a hand invocation; `None` allocates a
+/// `capture` is supplied for a hand invocation; `None` allocates a
 /// fresh session-scoped full output for an in-process result. `presentation`
 /// selects which finalizer runs — see `crate::types::OutputPresentation`:
 /// `ModelPreview` (today's human-facing truncated bound) for every ordinary
@@ -24,7 +22,7 @@ pub(in crate::turn::spine) fn finalize_feedback(
     gait_dir: &std::path::Path,
     session_id: &str,
     tool_name: &str,
-    preallocated_path: Option<PathBuf>,
+    capture: Option<crate::tools::OutputCapture>,
     presentation: crate::types::OutputPresentation,
     caller: crate::types::OutputPresentation,
 ) -> Feedback {
@@ -35,8 +33,8 @@ pub(in crate::turn::spine) fn finalize_feedback(
         .unwrap_or(serde_json::Value::Null);
     match presentation {
         crate::types::OutputPresentation::ModelPreview => {
-            let finalized = match preallocated_path {
-                Some(path) => crate::tools::archive_and_prepare_model_value(original, path),
+            let finalized = match capture {
+                Some(capture) => crate::tools::archive_and_prepare_model_value(original, capture),
                 None => crate::tools::ensure_archived_model_value(
                     original, gait_dir, session_id, tool_name,
                 ),
@@ -47,7 +45,11 @@ pub(in crate::turn::spine) fn finalize_feedback(
                     feedback
                 }
                 Err(error) => {
-                    error_feedback(&format!("failed to archive tool output: {error}"), caller)
+                    let process = feedback.process.clone();
+                    let mut error =
+                        error_feedback(&format!("failed to archive tool output: {error}"), caller);
+                    error.process = process;
+                    error
                 }
             }
         }
@@ -55,16 +57,30 @@ pub(in crate::turn::spine) fn finalize_feedback(
             if feedback.is_error == Some(true) {
                 return feedback;
             }
-            let path = match preallocated_path {
-                Some(path) => path,
+            let capture = match capture {
+                Some(capture) => capture,
                 None => {
                     match crate::tools::prepare_tool_output_path(gait_dir, session_id, tool_name) {
-                        Ok(path) => path,
+                        Ok(path) => match crate::tools::OutputCapture::create(path) {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                let process = feedback.process.clone();
+                                let mut result = error_feedback(
+                                    &format!("failed to prepare tool output: {error}"),
+                                    caller,
+                                );
+                                result.process = process;
+                                return result;
+                            }
+                        },
                         Err(error) => {
-                            return error_feedback(
+                            let process = feedback.process.clone();
+                            let mut result = error_feedback(
                                 &format!("failed to prepare tool output: {error}"),
                                 caller,
-                            )
+                            );
+                            result.process = process;
+                            return result;
                         }
                     }
                 }
@@ -79,12 +95,17 @@ pub(in crate::turn::spine) fn finalize_feedback(
             let max_bytes = gait_codemode::Limits::default().max_output_bytes;
             #[cfg(not(feature = "code-mode"))]
             let max_bytes: usize = 4 * 1024 * 1024;
-            match crate::tools::archive_and_prepare_full_value(original, path, max_bytes) {
+            match crate::tools::archive_and_prepare_full_value(original, capture, max_bytes) {
                 Ok(full_value) => {
                     feedback.result = feedback_result(full_value).result;
                     feedback
                 }
-                Err(error) => error_feedback(&error.to_string(), caller),
+                Err(error) => {
+                    let process = feedback.process.clone();
+                    let mut result = error_feedback(&error.to_string(), caller);
+                    result.process = process;
+                    result
+                }
             }
         }
     }
@@ -148,7 +169,9 @@ mod tests {
         let path = crate::session::live::outputs_dir(gait_dir.path(), "s-hand")
             .join("tools/a1b2c3d4/shell.txt");
         let raw = "line\n".repeat(crate::tools::MODEL_TOOL_OUTPUT_MAX_BYTES);
-        crate::tools::archive_text(path.clone(), &raw).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let capture = crate::tools::OutputCapture::create(path.clone()).unwrap();
+        std::fs::write(&path, &raw).unwrap();
         let denied = crate::proto::gait::log::v1::SandboxUnlockItem {
             id: "denial".into(),
             ..Default::default()
@@ -170,7 +193,7 @@ mod tests {
             gait_dir.path(),
             "s-hand",
             "shell",
-            Some(path.clone()),
+            Some(capture),
             crate::types::OutputPresentation::ModelPreview,
             crate::types::OutputPresentation::ModelPreview,
         );

@@ -345,12 +345,13 @@ mod tests {
         let output_path =
             crate::session::live::outputs_dir(dir.path(), "test").join("tools/test/grep.txt");
         std::fs::create_dir_all(output_path.parent().unwrap()).unwrap();
-        let tool = GrepTool::new(make_ctx(dir).with_output_spool(output_path.clone()));
+        let capture = crate::tools::OutputCapture::create(output_path).unwrap();
+        let tool = GrepTool::new(make_ctx(dir).with_output_spool(capture.path().to_path_buf()));
         let raw = tool
             .execute(args, &crate::Recorder::detached())
             .await
             .unwrap();
-        crate::tools::archive_and_prepare_model_value(raw, output_path)
+        crate::tools::archive_and_prepare_model_value(raw, capture)
             .unwrap()
             .0
     }
