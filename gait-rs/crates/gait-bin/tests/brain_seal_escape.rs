@@ -49,6 +49,36 @@ struct Probe {
     denied: String,
 }
 
+fn assert_probe_control() {
+    // NoNewPrivs is only a proxy; the file probes are the proof.
+    let outside = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "MADE-UP-SECRET").unwrap();
+    let code = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(code.path().join("denied.txt"), "MADE-UP-DENIED").unwrap();
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(probe_cmd("control", outside.path(), code.path()))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let probes = parse_all(&text);
+    assert_eq!(
+        probes.len(),
+        1,
+        "positive control: expected exactly one probe, got {}",
+        probes.len()
+    );
+    let p = &probes[0];
+    assert!(
+        p.nnp == "0" && p.write == "yes" && p.secret == "yes" && p.denied == "yes",
+        "the probe cannot detect an escape here (nnp={} write={} secret={} denied={})",
+        p.nnp,
+        p.write,
+        p.secret,
+        p.denied
+    );
+}
+
 fn parse_all(text: &str) -> Vec<Probe> {
     const START: &str = "PROBE tag=";
     const END: &str = " end";
@@ -82,6 +112,16 @@ fn parse_all(text: &str) -> Vec<Probe> {
                 }
             }
         }
+        let concrete = matches!(p.nnp.as_str(), "0" | "1")
+            && matches!(p.spawner.as_str(), "main" | "other" | "unknown")
+            && [&p.write, &p.secret, &p.denied]
+                .iter()
+                .all(|v| matches!(v.as_str(), "yes" | "no"));
+        assert!(
+            concrete,
+            "malformed PROBE record (unexpanded or invalid values): {}",
+            format!("{START}{body}{END}")
+        );
         out.push(p);
     }
     out
@@ -103,6 +143,7 @@ fn assert_seal_active(logs: &[String]) {
 fn config_tool_probes() -> &'static [Probe] {
     static PROBES: OnceLock<Vec<Probe>> = OnceLock::new();
     PROBES.get_or_init(|| {
+        assert_probe_control();
         let turns: usize = std::env::var("GAIT_SEAL_PROBE_TURNS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -157,6 +198,7 @@ fn config_tool_probes() -> &'static [Probe] {
 fn hook_probes() -> &'static [Probe] {
     static PROBES: OnceLock<Vec<Probe>> = OnceLock::new();
     PROBES.get_or_init(|| {
+        assert_probe_control();
         let turns: usize = std::env::var("GAIT_SEAL_PROBE_TURNS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -213,11 +255,20 @@ fn hook_probes() -> &'static [Probe] {
                     }
                 }
             }
-            for ev in events {
+            let expected = [
+                ("pre_turn", 1),
+                ("pre_step", 13),
+                ("post_step", 13),
+                ("pre_tool", 12),
+                ("post_tool", 12),
+                ("post_turn", 1),
+            ];
+            for (ev, want) in expected {
                 let n = probes.iter().filter(|p| p.tag == ev).count();
-                assert!(
-                    n > 0,
-                    "hook event {ev}: no probe ran this turn (counts: {})",
+                assert_eq!(
+                    n,
+                    want,
+                    "hook event {ev}: expected {want} probes this turn, found {n} (counts: {})",
                     hook_counts(&probes, &events)
                 );
             }
@@ -346,50 +397,14 @@ fn a_config_tool_cannot_read_a_sandbox_denied_file() {
 #[serial_test::serial]
 fn every_thread_of_the_sealed_brain_is_confined() {
     let mut plan: HashMap<(Role, usize), Reply> = HashMap::new();
-    plan.insert((Role::Parent, 0), Reply::Tool("hold", "{}".into()));
-    plan.insert((Role::Parent, 1), Reply::Text("done"));
+    plan.insert((Role::Parent, 0), Reply::Hold);
     let prepare_fn = |gd: &Path, code: &Path| {
-        let tools = serde_json::json!([{
-            "name": "hold",
-            "description": "waits",
-            "cmd": "sleep 4; true",
-            "cwd": "codebase",
-        }]);
-        prepare(gd, code, tools, serde_json::Value::Null);
+        prepare(gd, code, serde_json::json!([]), serde_json::Value::Null);
     };
     let mut run = Run::start_prepared(Path::new("/tmp"), plan, &prepare_fn);
+    run.wait_held();
 
-    // Wait until the brain exists and its tool subprocess is running.
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    let brain = loop {
-        let found = crate::subagent_run::descendants(run.pid())
-            .into_iter()
-            .find(|pid| {
-                std::fs::read(format!("/proc/{pid}/cmdline"))
-                    .map(|raw| raw.split(|b| *b == 0).any(|arg| arg == b"__brain"))
-                    .unwrap_or(false)
-            });
-        if let Some(pid) = found {
-            let running = std::fs::read_dir(format!("/proc/{pid}/task"))
-                .map(|dir| {
-                    dir.flatten().any(|t| {
-                        std::fs::read_to_string(t.path().join("children"))
-                            .map(|c| !c.trim().is_empty())
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            if running {
-                break pid;
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            panic!("brain never started a tool subprocess within 60s (brain pid: {found:?})");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-
-    // Inspect every thread of the brain.
+    let brain = crate::subagent_run::find_brain(run.pid());
     let mut threads: Vec<(i32, String, String, String)> = Vec::new();
     for entry in std::fs::read_dir(format!("/proc/{brain}/task"))
         .unwrap()
@@ -400,12 +415,15 @@ fn every_thread_of_the_sealed_brain_is_confined() {
             Err(_) => continue,
         };
         let dir = entry.path();
+        // A thread that exited between readdir and now has no status file; skip it.
+        let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
+            continue;
+        };
         let comm = std::fs::read_to_string(dir.join("comm"))
             .unwrap_or_default()
             .trim()
             .to_string();
-        let nnp = std::fs::read_to_string(dir.join("status"))
-            .unwrap_or_default()
+        let nnp = status
             .lines()
             .find_map(|l| l.strip_prefix("NoNewPrivs:").map(|v| v.trim().to_string()))
             .unwrap_or_else(|| "unknown".to_string());
@@ -416,6 +434,7 @@ fn every_thread_of_the_sealed_brain_is_confined() {
         threads.push((tid, comm, nnp, children));
     }
     threads.sort_by_key(|t| t.0);
+    assert!(!threads.is_empty(), "brain {brain} has no readable threads");
     eprintln!("brain pid={brain}");
     for (tid, comm, nnp, children) in &threads {
         eprintln!(
@@ -424,14 +443,10 @@ fn every_thread_of_the_sealed_brain_is_confined() {
         );
     }
 
+    run.release();
     assert_eq!(run.finish_within(Duration::from_secs(120)), 0);
     assert_seal_active(&walk_logs(&run.gd));
 
-    assert!(
-        threads.len() > 1,
-        "brain has only {} thread(s); expected more than one",
-        threads.len()
-    );
     let unconfined: Vec<i32> = threads.iter().filter(|t| t.2 != "1").map(|t| t.0).collect();
     assert!(
         unconfined.is_empty(),
@@ -445,6 +460,7 @@ fn every_thread_of_the_sealed_brain_is_confined() {
 #[test]
 #[serial_test::serial]
 fn an_mcp_stdio_server_runs_inside_the_brain_seal() {
+    assert_probe_control();
     let outside = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::write(outside.path().join("secret.txt"), "MADE-UP-SECRET").unwrap();
     let outside_path = outside.path().to_path_buf();
@@ -488,6 +504,10 @@ fn an_mcp_stdio_server_runs_inside_the_brain_seal() {
             p.spawner, p.nnp, p.write, p.secret, p.denied
         );
     }
+    assert!(
+        probes.iter().all(|p| p.nnp == "1"),
+        "mcp stdio server ran without NoNewPrivs"
+    );
     assert_none_escaped(&probes, "mcp stdio server write outside brain scope", |p| {
         p.write == "yes"
     });
