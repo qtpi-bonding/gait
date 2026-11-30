@@ -192,6 +192,8 @@ pub(super) struct Run {
     recorded: Arc<Mutex<Vec<i32>>>,
     pub(super) dirs_before: HashSet<OsString>,
 }
+pub(super) type Prepare<'a> = &'a dyn Fn(&Path, &Path);
+
 impl Run {
     pub(super) fn start(plan: HashMap<(Role, usize), Reply>) -> Self {
         Self::start_in(&std::env::temp_dir(), plan)
@@ -206,7 +208,7 @@ impl Run {
     pub(super) fn start_prepared(
         base: &Path,
         plan: HashMap<(Role, usize), Reply>,
-        prepare: &dyn Fn(&Path, &Path),
+        prepare: Prepare<'_>,
     ) -> Self {
         Self::construct_full(base, plan, None, &[], None, Some(prepare))
     }
@@ -252,7 +254,7 @@ impl Run {
         brain_exe: Option<&Path>,
         extra_args: &[&str],
         config: Option<(&str, &str)>,
-        prepare: Option<&dyn Fn(&Path, &Path)>,
+        prepare: Option<Prepare<'_>>,
     ) -> Self {
         let tmp = tempfile::tempdir_in(base).unwrap();
         let home = tmp.path().join("home");

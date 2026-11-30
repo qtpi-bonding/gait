@@ -131,8 +131,7 @@ fn parse_all(text: &str) -> Vec<Probe> {
                 .all(|v| matches!(v.as_str(), "yes" | "no"));
         assert!(
             concrete,
-            "malformed PROBE record (unexpanded or invalid values): {}",
-            format!("{START}{body}{END}")
+            "malformed PROBE record (unexpanded or invalid values): {START}{body}{END}"
         );
         out.push(p);
     }
@@ -448,6 +447,19 @@ fn the_hand_refuses_the_sandbox_denied_files() {
     let results = run.tool_results(Role::Parent, 2);
     eprintln!("hand results: {results}");
     assert!(!results.is_empty(), "no tool results recorded");
+    let lines: Vec<&str> = results.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected exactly 2 non-empty tool result lines, got {}",
+        lines.len()
+    );
+    for line in &lines {
+        assert!(
+            line.contains("denied by sandbox deny policy"),
+            "tool call was not refused by the sandbox deny policy: {line}"
+        );
+    }
     assert!(
         !results.contains("MADE-UP-DENIED"),
         "the hand read a sandbox-denied file"
@@ -462,6 +474,7 @@ fn the_hand_refuses_the_sandbox_denied_files() {
 #[test]
 #[serial_test::serial]
 fn every_thread_of_the_sealed_brain_is_confined() {
+    assert_probe_control();
     let mut plan: HashMap<(Role, usize), Reply> = HashMap::new();
     plan.insert((Role::Parent, 0), Reply::Hold);
     let prepare_fn = |gd: &Path, code: &Path| {
@@ -501,6 +514,11 @@ fn every_thread_of_the_sealed_brain_is_confined() {
     }
     threads.sort_by_key(|t| t.0);
     assert!(!threads.is_empty(), "brain {brain} has no readable threads");
+    assert!(
+        threads.iter().any(|t| t.0 == brain),
+        "brain {brain}: the sealing main thread was not observed; tids {:?}",
+        threads.iter().map(|t| t.0).collect::<Vec<_>>()
+    );
     eprintln!("brain pid={brain}");
     for (tid, comm, nnp, children) in &threads {
         eprintln!(
