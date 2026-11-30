@@ -683,9 +683,9 @@ pub(super) async fn dispatch_verifier(
                 }))
             } else {
                 // A failed tool call comes back as a plain string that says what
-                // failed, so keep that text as the output instead of hiding it.
+                // failed; like any other failed tool call, its text is capped.
                 let output = match outcome.value.as_str() {
-                    Some(text) => text.to_string(),
+                    Some(_) => unarchived_result_text(&outcome.value),
                     None => "verifier: unexpected tool output shape".into(),
                 };
                 Ok(VerifierDispatchOutcome::Executed(ShellExecution {
@@ -1993,8 +1993,7 @@ mod synapse_routing_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn verified_goal_keeps_the_text_of_a_failed_hand_call() {
+    async fn verifier_output_for_failed_hand(text: String) -> String {
         use crate::turn::nerve;
         use gait_proto::gait::sandbox::v1::{signal, Feedback};
 
@@ -2018,8 +2017,6 @@ mod synapse_routing_tests {
         let (brain_read, spine_write_half) = tokio::io::duplex(64 * 1024);
         let (spine_read_half, brain_write) = tokio::io::duplex(64 * 1024);
         let (writer, _handle) = nerve::start_nerve(brain_read, brain_write);
-        let text =
-            "hand error: error[gait.config.invalid]: gait.jsonc parse error in /x/gait.jsonc: boom";
         let task = tokio::spawn(async move {
             let mut r = spine_read_half;
             let mut w = spine_write_half;
@@ -2031,7 +2028,7 @@ mod synapse_routing_tests {
                     corr_id: signal.corr_id,
                     body: Some(signal::Body::Feedback(Feedback {
                         result: Some(pbjson_types::Value {
-                            kind: Some(pbjson_types::value::Kind::StringValue(text.into())),
+                            kind: Some(pbjson_types::value::Kind::StringValue(text.clone())),
                         }),
                         events: vec![],
                         denied: None,
@@ -2067,10 +2064,27 @@ mod synapse_routing_tests {
         match outcome {
             VerifierDispatchOutcome::Executed(execution) => {
                 assert_eq!(execution.exit_code, None);
-                assert_eq!(execution.output, text);
+                execution.output
             }
             other => panic!("expected Executed, got {:?}", other),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verified_goal_keeps_the_text_of_a_failed_hand_call() {
+        let text =
+            "hand error: error[gait.config.invalid]: gait.jsonc parse error in /x/gait.jsonc: boom"
+                .to_string();
+        let output = verifier_output_for_failed_hand(text.clone()).await;
+        assert_eq!(output, text);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verified_goal_caps_the_text_of_a_failed_hand_call() {
+        let text = format!("hand crashed: {}", "x".repeat(5000));
+        let output = verifier_output_for_failed_hand(text.clone()).await;
+        let expected = format!("{}...", text.chars().take(600).collect::<String>());
+        assert_eq!(output, expected);
     }
 
     #[tokio::test]
