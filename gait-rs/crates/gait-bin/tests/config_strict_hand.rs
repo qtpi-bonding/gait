@@ -357,3 +357,97 @@ fn the_hand_hands_its_loaded_shell_timeout_to_the_shell() {
     let text = format!("{outcome:?}");
     assert!(text.contains("NumberValue(124.0)"), "{text}");
 }
+
+#[test]
+#[serial_test::serial]
+fn a_config_broken_mid_turn_fails_the_next_tool_call_in_a_real_turn() {
+    use crate::subagent_run::{walk_logs, Reply, Role, Run};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    fn wait_for(path: &std::path::Path) {
+        let start = Instant::now();
+        while !path.exists() {
+            if start.elapsed() > Duration::from_secs(60) {
+                panic!("timed out waiting for {}", path.display());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let gate_cmd = |ready: &str, go: &str| {
+        format!(
+            "mkdir -p out && touch out/{ready} && timeout 60 sh -c 'until [ -f out/{go} ]; do sleep 0.1; done'"
+        )
+    };
+
+    let mut plan = HashMap::new();
+    plan.insert(
+        (Role::Parent, 0),
+        Reply::Tool(
+            "shell",
+            serde_json::json!({"cmd": gate_cmd("ready1", "go1"), "reason": "config strictness", "cwd": "."})
+                .to_string(),
+        ),
+    );
+    plan.insert(
+        (Role::Parent, 1),
+        Reply::Tool(
+            "read",
+            serde_json::json!({"file_path": "secret.txt"}).to_string(),
+        ),
+    );
+    plan.insert(
+        (Role::Parent, 2),
+        Reply::Tool(
+            "shell",
+            serde_json::json!({"cmd": gate_cmd("ready2", "go2"), "reason": "config strictness", "cwd": "."})
+                .to_string(),
+        ),
+    );
+    plan.insert(
+        (Role::Parent, 3),
+        Reply::Tool(
+            "read",
+            serde_json::json!({"file_path": "secret.txt"}).to_string(),
+        ),
+    );
+    plan.insert((Role::Parent, 4), Reply::Text("done"));
+
+    let mut run = Run::start(plan);
+    std::fs::write(run.code.join("secret.txt"), "MARKER-DENIED-CONTENT").unwrap();
+
+    wait_for(&run.code.join("out/ready1"));
+    let mut config: Value = serde_json::from_str(&gait_core::config::strip_jsonc_comments(
+        &std::fs::read_to_string(run.gd.join("gait.jsonc")).unwrap(),
+    ))
+    .unwrap();
+    config["sandbox"]["deny"]["read"] = serde_json::json!(["$CODEBASE/secret.txt"]);
+    let good = config.to_string();
+    std::fs::write(run.gd.join("gait.jsonc"), &good).unwrap();
+    std::fs::write(run.code.join("out/go1"), "").unwrap();
+
+    wait_for(&run.code.join("out/ready2"));
+    let broken = good[..good.len() - 2].to_owned();
+    std::fs::write(run.gd.join("gait.jsonc"), broken).unwrap();
+    std::fs::write(run.code.join("out/go2"), "").unwrap();
+
+    assert_eq!(run.finish_within(Duration::from_secs(90)), 0);
+
+    assert!(
+        run.tool_results(Role::Parent, 2)
+            .contains("denied by sandbox deny policy"),
+        "{}",
+        run.tool_results(Role::Parent, 2)
+    );
+    let step4 = run.tool_results(Role::Parent, 4);
+    assert!(step4.contains("gait.config.invalid"), "{step4}");
+    assert!(
+        step4.contains(&run.gd.join("gait.jsonc").display().to_string()),
+        "{step4}"
+    );
+    assert!(!step4.contains("MARKER-DENIED-CONTENT"), "{step4}");
+    let logs = walk_logs(&run.gd);
+    assert!(logs.iter().any(|l| l.contains("gait.config.invalid")));
+    assert!(!logs.iter().any(|l| l.contains("MARKER-DENIED-CONTENT")));
+}
