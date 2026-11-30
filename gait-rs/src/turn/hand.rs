@@ -65,6 +65,16 @@ fn deny_home_unresolved_message(
     )
 }
 
+/// Failure message when a present `gait.jsonc` cannot be loaded: the tool call
+/// was not run and the hand fails closed.
+fn config_invalid_message(err: &anyhow::Error) -> String {
+    format!(
+        "error[{}]: {}. This tool call was not run. Do not retry it; tell the user to fix the file.",
+        coded_error::facts_anyhow(err).code,
+        err
+    )
+}
+
 // ── sigterm guard ─────────────────────────────────────────────────────────────
 
 /// On a teardown SIGTERM (sent by `Containment::stop` before its 300ms→SIGKILL
@@ -149,15 +159,28 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
         crate::tools::coerce_int_params(raw)
     };
 
+    // Loaded once, strictly: a present but unreadable or invalid gait.jsonc
+    // fails the call closed. The deny fields and `require` both come from this
+    // local config, never from the Impulse.
+    let local_config = match gait_types::config::load_config_with(
+        &config.gait_dir,
+        gait_types::config::ConfigLoadPolicy::Strict,
+    ) {
+        Ok(c) => c,
+        Err(e) => return err_outcome(config_invalid_message(&e)),
+    };
+
     // Computed before ToolCtx so tools (the shell tool in particular) can check
     // a requested `cwd` against scope before committing to it, instead of only
     // finding out when the kernel seal later rejects the subprocess spawn.
-    // Pure/side-effect-free (only reads `impulse`) — safe to compute this early;
-    // the seal itself still applies at the same point as before, below.
-    let seal_scope = match build_scope_from_impulse(&impulse, &config.gait_dir, &config.codebase) {
-        Ok(scope) => scope,
-        Err(e) => return err_outcome(deny_home_unresolved_message(&e)),
-    };
+    // Writes nothing, so it is safe to compute this early; the seal itself
+    // still applies at the same point as before, below.
+    let seal_scope =
+        match build_scope_from_impulse(&impulse, &local_config, &config.gait_dir, &config.codebase)
+        {
+            Ok(scope) => scope,
+            Err(e) => return err_outcome(deny_home_unresolved_message(&e)),
+        };
 
     let ctx = {
         let mut ctx = ToolCtx::new(
@@ -237,7 +260,7 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
     // itself — this is irreversible.
     let seal_status = if config.seal {
         let applied = crate::sandbox::platform_sandbox().apply(&seal_scope);
-        match settle_seal(local_sandbox_require(&config.gait_dir), applied) {
+        match settle_seal(local_config.sandbox.require, applied) {
             Ok(status) => status,
             Err(required) => return err_outcome(required),
         }
@@ -492,6 +515,7 @@ async fn hand_body(config: HandConfig) -> hand_response::Outcome {
 /// these two fields regardless of what it sends over the wire. This is what
 /// makes the deny policy a floor rather than a claim.
 fn local_deny_policy(
+    cfg: &gait_types::config::GaitConfig,
     gait_dir: &Path,
     codebase: &Path,
 ) -> Result<
@@ -499,6 +523,7 @@ fn local_deny_policy(
     gait_sandbox::sandbox::ceiling::DenyHomeUnresolved,
 > {
     local_deny_policy_with(
+        cfg,
         gait_dir,
         codebase,
         |k| std::env::var_os(k),
@@ -510,6 +535,7 @@ fn local_deny_policy(
 /// entries are expanded through the same path-var expansion the sandbox uses
 /// for its readable/writable entries (`~/` -> home, `$CODEBASE` -> codebase).
 fn local_deny_policy_with(
+    cfg: &gait_types::config::GaitConfig,
     gait_dir: &Path,
     codebase: &Path,
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -518,7 +544,6 @@ fn local_deny_policy_with(
     (crate::sandbox::DenyPolicy, crate::sandbox::DenyPolicy),
     gait_sandbox::sandbox::ceiling::DenyHomeUnresolved,
 > {
-    let cfg = gait_types::config::load_config(gait_dir);
     let home = var("HOME")
         .and_then(|v| v.into_string().ok())
         .map(PathBuf::from)
@@ -554,12 +579,6 @@ fn local_deny_policy_with(
         write.subpaths.push(path);
     }
     Ok((read, write))
-}
-
-/// Whether the hand's own local config demands a working kernel seal. Like the
-/// deny policy this is never taken from the Impulse.
-fn local_sandbox_require(gait_dir: &Path) -> bool {
-    gait_types::config::load_config(gait_dir).sandbox.require
 }
 
 /// The seal is required but unavailable: the tool call is not run.
@@ -703,15 +722,16 @@ fn classify_denial_by_path(target: &Path, deny: &DenyPolicy) -> Option<String> {
 /// turning it into the kernel-level scope (Seatbelt profile on macOS, Landlock
 /// on Linux) and applying it. Defaults to a Deny-network empty scope if the
 /// Impulse carries no request (defensive — should not happen in practice).
-/// `read_deny`/`write_deny` are ALWAYS sourced from `gait_dir`'s local config —
-/// see [`local_deny_policy`] — never from `impulse.requested`, even in the
-/// defensive empty-scope branch below.
+/// `read_deny`/`write_deny` are ALWAYS sourced from the hand's own loaded
+/// config (`local_config`, see [`local_deny_policy`]) — never from
+/// `impulse.requested`, even in the defensive empty-scope branch below.
 pub fn build_scope_from_impulse(
     impulse: &Impulse,
+    local_config: &gait_types::config::GaitConfig,
     gait_dir: &Path,
     codebase: &Path,
 ) -> Result<SandboxScope, gait_sandbox::sandbox::ceiling::DenyHomeUnresolved> {
-    let (read_deny, write_deny) = local_deny_policy(gait_dir, codebase)?;
+    let (read_deny, write_deny) = local_deny_policy(local_config, gait_dir, codebase)?;
 
     let Some(s) = impulse.requested.as_ref() else {
         return Ok(SandboxScope {
@@ -792,6 +812,11 @@ fn select_fs(impulse: &Impulse) -> std::sync::Arc<dyn FsBackend> {
 mod tests {
     use super::*;
 
+    fn loaded(dir: &Path) -> gait_types::config::GaitConfig {
+        gait_types::config::load_config_with(dir, gait_types::config::ConfigLoadPolicy::Strict)
+            .unwrap()
+    }
+
     fn unavailable() -> anyhow::Result<crate::sandbox::SandboxStatus> {
         Ok(crate::sandbox::SandboxStatus::Unavailable {
             reason: "landlock is not enabled".into(),
@@ -834,23 +859,24 @@ mod tests {
     #[test]
     fn require_comes_from_local_config_only() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!local_sandbox_require(dir.path()), "default is false");
+        assert!(!loaded(dir.path()).sandbox.require, "default is false");
         std::fs::write(
             dir.path().join("gait.jsonc"),
             "{ \"sandbox\": { \"require\": true } }",
         )
         .unwrap();
-        assert!(local_sandbox_require(dir.path()));
+        assert!(loaded(dir.path()).sandbox.require);
         // The Impulse has no field that can set it: an Impulse whose requested
         // scope is as permissive as the wire allows does not change the answer.
         let other = tempfile::tempdir().unwrap();
         let _ = build_scope_from_impulse(
             &gait_proto::gait::sandbox::v1::Impulse::default(),
+            &loaded(other.path()),
             other.path(),
             other.path(),
         )
         .unwrap();
-        assert!(!local_sandbox_require(other.path()));
+        assert!(!loaded(other.path()).sandbox.require);
     }
 
     #[test]
@@ -1169,7 +1195,13 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         gait_ops::workspace::run_init(dir.path()).unwrap();
 
-        let scope = build_scope_from_impulse(&impulse, dir.path(), Path::new("/codebase")).unwrap();
+        let scope = build_scope_from_impulse(
+            &impulse,
+            &loaded(dir.path()),
+            dir.path(),
+            Path::new("/codebase"),
+        )
+        .unwrap();
 
         // The hand must have sourced read_deny/write_deny from its OWN local
         // SandboxConfig (loaded independently, not from `impulse`), not from the
@@ -1185,7 +1217,8 @@ mod tests {
     fn identity_folders_are_denied_to_read_and_write() {
         let dir = tempfile::TempDir::new().unwrap();
         gait_ops::workspace::run_init(dir.path()).unwrap();
-        let (read, write) = local_deny_policy(dir.path(), Path::new("/codebase")).unwrap();
+        let (read, write) =
+            local_deny_policy(&loaded(dir.path()), dir.path(), Path::new("/codebase")).unwrap();
         let key = dir.path().join("identity").join("device.jwk.json");
         assert!(classify_denial_by_path(&key, &read).is_some());
         assert!(classify_denial_by_path(&key, &write).is_some());
@@ -1203,9 +1236,13 @@ mod tests {
         let var = move |k: &str| {
             (k == "MACHINE_IDENTITY_DIR").then(|| machine_path.clone().into_os_string())
         };
-        let (read, write) = local_deny_policy_with(dir.path(), Path::new("/codebase"), var, || {
-            gait_sandbox::sandbox::ceiling::native_home().ok()
-        })
+        let (read, write) = local_deny_policy_with(
+            &loaded(dir.path()),
+            dir.path(),
+            Path::new("/codebase"),
+            var,
+            || gait_sandbox::sandbox::ceiling::native_home().ok(),
+        )
         .unwrap();
         let key = machine.path().join("services").join("some.jwk.json");
         assert!(
@@ -1228,10 +1265,11 @@ mod tests {
         let ws = tempfile::TempDir::new().unwrap();
         let home_path = home.path().to_path_buf();
         let var = move |k: &str| (k == "HOME").then(|| home_path.clone().into_os_string());
-        let (read_deny, write_deny) = local_deny_policy_with(gait.path(), ws.path(), var, || {
-            gait_sandbox::sandbox::ceiling::native_home().ok()
-        })
-        .unwrap();
+        let (read_deny, write_deny) =
+            local_deny_policy_with(&loaded(gait.path()), gait.path(), ws.path(), var, || {
+                gait_sandbox::sandbox::ceiling::native_home().ok()
+            })
+            .unwrap();
         let machine = home.path().join(".local/share/machine-identity");
         assert!(!machine.exists());
         assert!(read_deny.subpaths.contains(&machine));
@@ -1266,9 +1304,13 @@ mod tests {
         gait_ops::workspace::run_init(dir.path()).unwrap();
         let var =
             |k: &str| (k == gait_identity::DENY_PATHS_ENV).then(|| "/spine/a:/spine/m".into());
-        let (read, _) = local_deny_policy_with(dir.path(), Path::new("/codebase"), var, || {
-            gait_sandbox::sandbox::ceiling::native_home().ok()
-        })
+        let (read, _) = local_deny_policy_with(
+            &loaded(dir.path()),
+            dir.path(),
+            Path::new("/codebase"),
+            var,
+            || gait_sandbox::sandbox::ceiling::native_home().ok(),
+        )
         .unwrap();
         assert!(classify_denial_by_path(Path::new("/spine/m/x"), &read).is_some());
     }
@@ -1280,11 +1322,14 @@ mod tests {
         let home = tempfile::TempDir::new().unwrap();
         let home_path = home.path().to_path_buf();
         let var = move |k: &str| (k == "HOME").then(|| home_path.clone().into_os_string());
-        let (read, write) =
-            local_deny_policy_with(gait.path(), Path::new("/codebase"), var, || {
-                gait_sandbox::sandbox::ceiling::native_home().ok()
-            })
-            .unwrap();
+        let (read, write) = local_deny_policy_with(
+            &loaded(gait.path()),
+            gait.path(),
+            Path::new("/codebase"),
+            var,
+            || gait_sandbox::sandbox::ceiling::native_home().ok(),
+        )
+        .unwrap();
         let denied = [
             home.path().join(".ssh/x"),
             home.path().join(".aws/credentials"),
@@ -1322,7 +1367,13 @@ mod tests {
         // silently matching nothing.
         let gait = tempfile::TempDir::new().unwrap();
         gait_ops::workspace::run_init(gait.path()).unwrap();
-        let result = local_deny_policy_with(gait.path(), Path::new("/codebase"), |_| None, || None);
+        let result = local_deny_policy_with(
+            &loaded(gait.path()),
+            gait.path(),
+            Path::new("/codebase"),
+            |_| None,
+            || None,
+        );
         let err = result.expect_err("unresolved home with `~` deny entries must be an error");
         assert!(
             err.to_string().contains("~/"),
@@ -1350,8 +1401,14 @@ mod tests {
             r#"{ "sandbox": { "deny": { "read": ["$CODEBASE/secret", "/abs/x"], "write": [] } } }"#,
         )
         .unwrap();
-        let (read, write) =
-            local_deny_policy_with(dir.path(), Path::new("/codebase"), |_| None, || None).unwrap();
+        let (read, write) = local_deny_policy_with(
+            &loaded(dir.path()),
+            dir.path(),
+            Path::new("/codebase"),
+            |_| None,
+            || None,
+        )
+        .unwrap();
         assert!(classify_denial_by_path(Path::new("/codebase/secret/k"), &read).is_some());
         assert!(classify_denial_by_path(Path::new("/codebase/other"), &read).is_none());
         assert!(

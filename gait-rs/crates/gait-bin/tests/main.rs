@@ -9,6 +9,7 @@ mod auth_models;
 mod bad_config;
 mod code_mode_failures;
 mod config;
+mod config_strict_hand;
 mod detached_run;
 mod exit_codes;
 mod failed_tool_hand;

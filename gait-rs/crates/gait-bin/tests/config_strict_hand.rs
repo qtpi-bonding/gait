@@ -1,0 +1,342 @@
+#![cfg(target_os = "linux")]
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use gait_proto::gait::sandbox::v1::{
+    hand_response, network_scope::Mode, HandResponse, Impulse, NetworkScope, OutputCaptureMode,
+    OutputPresentation, Scope,
+};
+use prost::Message;
+use serde_json::Value;
+
+type HandOutcome = gait_proto::gait::sandbox::v1::hand_response::Outcome;
+
+struct Fixture {
+    gait_dir: tempfile::TempDir,
+    codebase: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let fixture = Self {
+            gait_dir: tempfile::tempdir().unwrap(),
+            codebase: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir_all(fixture.codebase.path().join("out")).unwrap();
+        std::fs::create_dir_all(fixture.gait_dir.path().join("spool")).unwrap();
+        std::fs::create_dir_all(fixture.gait_dir.path().join("tmp")).unwrap();
+        fixture
+    }
+
+    fn config(&self, bytes: impl AsRef<[u8]>) {
+        std::fs::write(self.gait_dir.path().join("gait.jsonc"), bytes).unwrap();
+    }
+
+    fn scope(&self) -> Scope {
+        Scope {
+            read_all: true,
+            readable: vec![
+                self.codebase.path().display().to_string(),
+                self.gait_dir.path().display().to_string(),
+            ],
+            writable: vec![
+                self.codebase.path().display().to_string(),
+                self.gait_dir.path().display().to_string(),
+            ],
+            network: Some(NetworkScope {
+                mode: Mode::Deny as i32,
+                hosts: vec![],
+            }),
+            local_bind: false,
+            read_deny: None,
+            write_deny: None,
+        }
+    }
+
+    fn call(&self, tool: &str, args: Value, seal: bool) -> HandOutcome {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = self.gait_dir.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mode = match tool {
+            "shell" | "grep" => OutputCaptureMode::Spool,
+            "read" | "write" | "ls" => OutputCaptureMode::Returned,
+            _ => panic!("unsupported test tool"),
+        };
+        let spool = self
+            .gait_dir
+            .path()
+            .join("spool")
+            .join(format!("{tool}.out"));
+        if mode == OutputCaptureMode::Spool {
+            std::fs::File::create(&spool).unwrap();
+        }
+        let impulse = Impulse {
+            tool: tool.to_owned(),
+            args: Some(serde_json::from_value(args).unwrap()),
+            requested: Some(self.scope()),
+            prefetch: None,
+            shell_whitelist_patterns: vec![],
+            output_capture_mode: mode as i32,
+            output_presentation: OutputPresentation::ModelPreview as i32,
+        };
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gait"));
+        command
+            .args(["__run-tool", "--gait-dir"])
+            .arg(self.gait_dir.path())
+            .args(["--codebase"])
+            .arg(self.codebase.path())
+            .args([
+                "--session",
+                "config-strict-hand",
+                "--tool",
+                tool,
+                "--seal",
+                if seal { "true" } else { "false" },
+            ])
+            .env("HOME", home.path())
+            .env("TMPDIR", &tmp);
+        if mode == OutputCaptureMode::Spool {
+            command.args(["--output-spool"]).arg(&spool);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&impulse.encode_to_vec())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        HandResponse::decode(output.stdout.as_slice())
+            .unwrap()
+            .outcome
+            .unwrap()
+    }
+
+    fn assert_config_refusal(&self, outcome: HandOutcome, absent: &[&str]) {
+        let text = match outcome {
+            hand_response::Outcome::Error(error) => error.message,
+            other => panic!("expected config refusal, got {other:?}"),
+        };
+        assert!(text.contains("gait.config.invalid"), "{text}");
+        assert!(
+            text.contains(
+                &self
+                    .gait_dir
+                    .path()
+                    .join("gait.jsonc")
+                    .display()
+                    .to_string()
+            ),
+            "{text}"
+        );
+        let encoded = format!("{text:?}");
+        for marker in absent {
+            assert!(
+                !encoded.contains(marker),
+                "response contains forbidden marker {marker:?}: {encoded}"
+            );
+        }
+    }
+
+    fn good_config() -> &'static str {
+        r#"{"sandbox":{"deny":{"read":["$CODEBASE/secret.txt"],"write":["$CODEBASE/secret.txt"]}}}"#
+    }
+
+    fn broken_good_config() -> String {
+        Self::good_config()[..Self::good_config().len() - 2].to_owned()
+    }
+
+    fn secret(&self) -> PathBuf {
+        self.codebase.path().join("secret.txt")
+    }
+    fn marker(&self) -> PathBuf {
+        self.codebase.path().join("out").join("config-marker")
+    }
+    fn shell_marker(&self) -> Value {
+        serde_json::json!({"cmd": format!("printf MARKER-SHELL > {}", self.marker().display()), "reason":"config strictness", "cwd":"."})
+    }
+}
+
+#[test]
+fn a_read_of_a_denied_file_fails_once_the_config_breaks() {
+    let f = Fixture::new();
+    std::fs::write(f.secret(), "MARKER-DENIED-CONTENT").unwrap();
+    f.config(Fixture::good_config());
+    let first = f.call("read", serde_json::json!({"file_path":"secret.txt"}), true);
+    let text = format!("{first:?}");
+    assert!(text.contains("denied by sandbox deny policy"));
+    assert!(!text.contains("MARKER-DENIED-CONTENT"));
+    f.config(Fixture::broken_good_config());
+    f.assert_config_refusal(
+        f.call("read", serde_json::json!({"file_path":"secret.txt"}), true),
+        &["MARKER-DENIED-CONTENT"],
+    );
+}
+
+#[test]
+fn a_write_fails_and_leaves_the_file_unchanged_once_the_config_breaks() {
+    let f = Fixture::new();
+    std::fs::write(f.secret(), "ORIGINAL-SECRET").unwrap();
+    f.config(Fixture::good_config());
+    f.config(Fixture::broken_good_config());
+    f.assert_config_refusal(
+        f.call(
+            "write",
+            serde_json::json!({"file_path":"secret.txt","content":"CHANGED"}),
+            true,
+        ),
+        &["CHANGED"],
+    );
+    f.assert_config_refusal(
+        f.call(
+            "write",
+            serde_json::json!({"file_path":"plain.txt","content":"PLAIN"}),
+            true,
+        ),
+        &["PLAIN"],
+    );
+    assert_eq!(std::fs::read(f.secret()).unwrap(), b"ORIGINAL-SECRET");
+    assert!(!f.codebase.path().join("plain.txt").exists());
+}
+
+#[test]
+fn a_shell_command_is_not_run_once_the_config_breaks() {
+    let f = Fixture::new();
+    f.config(Fixture::good_config());
+    let first = f.call("shell", f.shell_marker(), true);
+    assert!(format!("{first:?}").contains("[exit 0]"));
+    assert!(f.marker().exists());
+    std::fs::remove_file(f.marker()).unwrap();
+    f.config(Fixture::broken_good_config());
+    f.assert_config_refusal(f.call("shell", f.shell_marker(), true), &["MARKER-SHELL"]);
+    assert!(!f.marker().exists());
+}
+
+#[test]
+fn an_unsealed_call_is_refused_too() {
+    let f = Fixture::new();
+    f.config(Fixture::broken_good_config());
+    f.assert_config_refusal(f.call("shell", f.shell_marker(), false), &["MARKER-SHELL"]);
+    assert!(!f.marker().exists());
+}
+
+#[test]
+fn a_detached_shell_is_not_started_once_the_config_breaks() {
+    let f = Fixture::new();
+    f.config(Fixture::broken_good_config());
+    let mut args = f.shell_marker();
+    args["detached"] = Value::Bool(true);
+    f.assert_config_refusal(f.call("shell", args, true), &["MARKER-SHELL"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(!f.marker().exists());
+    assert!(!f.gait_dir.path().join("processes").exists());
+}
+
+#[test]
+fn ls_and_grep_are_refused_once_the_config_breaks() {
+    let f = Fixture::new();
+    std::fs::write(f.codebase.path().join("plain.txt"), "MARKER-LS-GREP").unwrap();
+    f.config(Fixture::broken_good_config());
+    f.assert_config_refusal(
+        f.call("ls", serde_json::json!({"path":"."}), true),
+        &["MARKER-LS-GREP"],
+    );
+    f.assert_config_refusal(
+        f.call(
+            "grep",
+            serde_json::json!({"pattern":"MARKER-LS-GREP"}),
+            true,
+        ),
+        &["MARKER-LS-GREP"],
+    );
+}
+
+#[test]
+fn a_config_that_is_not_utf8_refuses_the_call() {
+    let f = Fixture::new();
+    std::fs::write(f.codebase.path().join("plain.txt"), "MARKER-PLAIN-CONTENT").unwrap();
+    f.config([0xff, 0xfe]);
+    f.assert_config_refusal(
+        f.call("read", serde_json::json!({"file_path":"plain.txt"}), true),
+        &["MARKER-PLAIN-CONTENT"],
+    );
+}
+
+#[test]
+fn a_config_with_a_wrong_type_refuses_the_call() {
+    let f = Fixture::new();
+    std::fs::write(f.codebase.path().join("plain.txt"), "MARKER-PLAIN-CONTENT").unwrap();
+    f.config(r#"{"sandbox":{"deny":"x"}}"#);
+    f.assert_config_refusal(
+        f.call("read", serde_json::json!({"file_path":"plain.txt"}), true),
+        &["MARKER-PLAIN-CONTENT"],
+    );
+}
+
+#[test]
+fn a_required_seal_that_the_config_no_longer_states_is_not_run() {
+    let f = Fixture::new();
+    f.config(r#"{"sandbox":{"require":true}}"#);
+    let first = f.call("shell", f.shell_marker(), true);
+    assert!(format!("{first:?}").contains("[exit 0]"));
+    assert!(f.marker().exists());
+    std::fs::remove_file(f.marker()).unwrap();
+    f.config(r#"{"sandbox":{"require":true}"#);
+    f.assert_config_refusal(f.call("shell", f.shell_marker(), true), &["MARKER-SHELL"]);
+    assert!(!f.marker().exists());
+}
+
+#[test]
+fn a_repaired_config_works_again_and_the_deny_still_holds() {
+    let f = Fixture::new();
+    std::fs::write(f.secret(), "MARKER-DENIED-CONTENT").unwrap();
+    std::fs::write(f.codebase.path().join("plain.txt"), "PLAIN-CONTENT").unwrap();
+    f.config(Fixture::broken_good_config());
+    f.assert_config_refusal(
+        f.call("read", serde_json::json!({"file_path":"plain.txt"}), true),
+        &["PLAIN-CONTENT"],
+    );
+    f.config(Fixture::good_config());
+    assert!(format!(
+        "{:?}",
+        f.call("read", serde_json::json!({"file_path":"plain.txt"}), true)
+    )
+    .contains("PLAIN-CONTENT"));
+    let denied = f.call("read", serde_json::json!({"file_path":"secret.txt"}), true);
+    assert!(format!("{denied:?}").contains("denied by sandbox deny policy"));
+    assert!(!f.marker().exists());
+}
+
+#[test]
+fn a_missing_config_runs_on_defaults() {
+    let f = Fixture::new();
+    std::fs::write(f.codebase.path().join("plain.txt"), "PLAIN-CONTENT").unwrap();
+    let outcome = f.call("read", serde_json::json!({"file_path":"plain.txt"}), true);
+    assert!(format!("{outcome:?}").contains("PLAIN-CONTENT"));
+}
+
+#[test]
+fn a_relative_writable_entry_refuses_the_call_and_names_the_file() {
+    let f = Fixture::new();
+    f.config(r#"{"sandbox":{"writable":["src/"]}}"#);
+    let outcome = f.call("shell", f.shell_marker(), true);
+    f.assert_config_refusal(outcome, &["MARKER-SHELL"]);
+    let encoded = format!(
+        "{:?}",
+        f.call("read", serde_json::json!({"file_path":"plain.txt"}), true)
+    );
+    assert!(encoded.contains("sandbox.writable"));
+    assert!(!f.marker().exists());
+}
