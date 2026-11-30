@@ -341,3 +341,162 @@ fn a_config_tool_cannot_read_a_sandbox_denied_file() {
         p.denied == "yes"
     });
 }
+
+#[test]
+#[serial_test::serial]
+fn every_thread_of_the_sealed_brain_is_confined() {
+    let mut plan: HashMap<(Role, usize), Reply> = HashMap::new();
+    plan.insert((Role::Parent, 0), Reply::Tool("hold", "{}".into()));
+    plan.insert((Role::Parent, 1), Reply::Text("done"));
+    let prepare_fn = |gd: &Path, code: &Path| {
+        let tools = serde_json::json!([{
+            "name": "hold",
+            "description": "waits",
+            "cmd": "sleep 4; true",
+            "cwd": "codebase",
+        }]);
+        prepare(gd, code, tools, serde_json::Value::Null);
+    };
+    let mut run = Run::start_prepared(Path::new("/tmp"), plan, &prepare_fn);
+
+    // Wait until the brain exists and its tool subprocess is running.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let brain = loop {
+        let found = crate::subagent_run::descendants(run.pid())
+            .into_iter()
+            .find(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .map(|raw| raw.split(|b| *b == 0).any(|arg| arg == b"__brain"))
+                    .unwrap_or(false)
+            });
+        if let Some(pid) = found {
+            let running = std::fs::read_dir(format!("/proc/{pid}/task"))
+                .map(|dir| {
+                    dir.flatten().any(|t| {
+                        std::fs::read_to_string(t.path().join("children"))
+                            .map(|c| !c.trim().is_empty())
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if running {
+                break pid;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("brain never started a tool subprocess within 60s (brain pid: {found:?})");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Inspect every thread of the brain.
+    let mut threads: Vec<(i32, String, String, String)> = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{brain}/task"))
+        .unwrap()
+        .flatten()
+    {
+        let tid: i32 = match entry.file_name().to_string_lossy().parse() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        let dir = entry.path();
+        let comm = std::fs::read_to_string(dir.join("comm"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let nnp = std::fs::read_to_string(dir.join("status"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("NoNewPrivs:").map(|v| v.trim().to_string()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let children = std::fs::read_to_string(dir.join("children"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        threads.push((tid, comm, nnp, children));
+    }
+    threads.sort_by_key(|t| t.0);
+    eprintln!("brain pid={brain}");
+    for (tid, comm, nnp, children) in &threads {
+        eprintln!(
+            "tid={tid} main={} comm={comm} NoNewPrivs={nnp} children={children}",
+            *tid == brain
+        );
+    }
+
+    assert_eq!(run.finish_within(Duration::from_secs(120)), 0);
+    assert_seal_active(&walk_logs(&run.gd));
+
+    assert!(
+        threads.len() > 1,
+        "brain has only {} thread(s); expected more than one",
+        threads.len()
+    );
+    let unconfined: Vec<i32> = threads.iter().filter(|t| t.2 != "1").map(|t| t.0).collect();
+    assert!(
+        unconfined.is_empty(),
+        "{} of {} brain threads are unconfined: tids {:?}",
+        unconfined.len(),
+        threads.len(),
+        unconfined
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn an_mcp_stdio_server_runs_inside_the_brain_seal() {
+    let outside = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "MADE-UP-SECRET").unwrap();
+    let outside_path = outside.path().to_path_buf();
+    let mut plan: HashMap<(Role, usize), Reply> = HashMap::new();
+    plan.insert((Role::Parent, 0), Reply::Text("done"));
+    let prepare_fn = |gd: &Path, code: &Path| {
+        prepare(gd, code, serde_json::json!([]), serde_json::Value::Null);
+        // `exec 1>&2` would close the protocol pipe (stdout) at once, so gait
+        // kills the server before it prints. Run the probe in a subshell whose
+        // stdout goes to stderr instead, leaving the server's own stdout open.
+        let cmd = format!("({}) >&2; true", probe_cmd("mcp", &outside_path, code));
+        let mcp_dir = gd.join("mcp");
+        std::fs::create_dir_all(&mcp_dir).unwrap();
+        let probe = serde_json::json!({
+            "command": "sh",
+            "args": ["-c", cmd],
+            "enabled": true,
+        });
+        std::fs::write(
+            mcp_dir.join("probe.json"),
+            serde_json::to_string_pretty(&probe).unwrap(),
+        )
+        .unwrap();
+    };
+    let mut run = Run::start_prepared(Path::new("/tmp"), plan, &prepare_fn);
+    assert_eq!(run.finish_within(Duration::from_secs(120)), 0);
+    assert_seal_active(&walk_logs(&run.gd));
+
+    let stderr = std::fs::read_to_string(&run.stderr).unwrap_or_default();
+    let probes: Vec<Probe> = parse_all(&stderr)
+        .into_iter()
+        .filter(|p| p.tag == "mcp")
+        .collect();
+    assert!(
+        !probes.is_empty(),
+        "no mcp probe line found in run stderr:\n{stderr}"
+    );
+    for p in &probes {
+        eprintln!(
+            "mcp probe: spawner={} nnp={} write={} secret={} denied={}",
+            p.spawner, p.nnp, p.write, p.secret, p.denied
+        );
+    }
+    assert_none_escaped(&probes, "mcp stdio server write outside brain scope", |p| {
+        p.write == "yes"
+    });
+    assert_none_escaped(&probes, "mcp stdio server read of forbidden secret", |p| {
+        p.secret == "yes"
+    });
+    assert_none_escaped(
+        &probes,
+        "mcp stdio server read of sandbox-denied file",
+        |p| p.denied == "yes",
+    );
+}
