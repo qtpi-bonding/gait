@@ -201,6 +201,16 @@ impl Run {
         Self::construct(base, plan, None, &[])
     }
 
+    /// Like `start_in`, but calls `prepare(&gd, &code)` after `gait init` and
+    /// `inference add`, before the turn process is spawned.
+    pub(super) fn start_prepared(
+        base: &Path,
+        plan: HashMap<(Role, usize), Reply>,
+        prepare: &dyn Fn(&Path, &Path),
+    ) -> Self {
+        Self::construct_full(base, plan, None, &[], None, Some(prepare))
+    }
+
     pub(super) fn start_args(plan: HashMap<(Role, usize), Reply>, extra_args: &[&str]) -> Self {
         Self::construct(&std::env::temp_dir(), plan, None, extra_args)
     }
@@ -232,6 +242,17 @@ impl Run {
         brain_exe: Option<&Path>,
         extra_args: &[&str],
         config: Option<(&str, &str)>,
+    ) -> Self {
+        Self::construct_full(base, plan, brain_exe, extra_args, config, None)
+    }
+
+    fn construct_full(
+        base: &Path,
+        plan: HashMap<(Role, usize), Reply>,
+        brain_exe: Option<&Path>,
+        extra_args: &[&str],
+        config: Option<(&str, &str)>,
+        prepare: Option<&dyn Fn(&Path, &Path)>,
     ) -> Self {
         let tmp = tempfile::tempdir_in(base).unwrap();
         let home = tmp.path().join("home");
@@ -326,6 +347,9 @@ impl Run {
         let stdout = tmp.path().join("stdout");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_gait"));
         base(&mut cmd);
+        if let Some(prepare) = prepare {
+            prepare(&gd, &code);
+        }
         if let Some(brain_exe) = brain_exe {
             cmd.env("GAIT_BRAIN_EXE", brain_exe);
         }
