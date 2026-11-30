@@ -603,10 +603,20 @@ pub fn load_config_with(gait_dir: &Path, policy: ConfigLoadPolicy) -> anyhow::Re
         Ok(config) => match policy {
             ConfigLoadPolicy::Strict => {
                 for entry in &config.sandbox.readable {
-                    check_sandbox_path_entry("sandbox.readable", entry)?;
+                    if let Some(problem) = sandbox_path_entry_problem("sandbox.readable", entry) {
+                        return Err(invalid(format!(
+                            "gait.jsonc at {}: {problem}",
+                            path.display()
+                        )));
+                    }
                 }
                 for entry in &config.sandbox.writable {
-                    check_sandbox_path_entry("sandbox.writable", entry)?;
+                    if let Some(problem) = sandbox_path_entry_problem("sandbox.writable", entry) {
+                        return Err(invalid(format!(
+                            "gait.jsonc at {}: {problem}",
+                            path.display()
+                        )));
+                    }
                 }
                 Ok(config)
             }
@@ -622,11 +632,13 @@ pub fn load_config_with(gait_dir: &Path, policy: ConfigLoadPolicy) -> anyhow::Re
     }
 }
 
-/// Refuse sandbox path entries that could never match an absolute target:
+/// Return a problem message for sandbox path entries that could never match an absolute target:
 /// a relative entry like `src/` expands to a relative path and is silently
 /// dead at enforcement time. Accept absolute paths, `~/...`, `$CODEBASE/...`
 /// (and `*` for the readable allow-all).
-fn check_sandbox_path_entry(field: &str, entry: &str) -> anyhow::Result<()> {
+///
+/// Returns `None` when the entry is acceptable.
+fn sandbox_path_entry_problem(field: &str, entry: &str) -> Option<String> {
     let ok = entry.starts_with('/')
         || entry == "~"
         || entry.starts_with("~/")
@@ -634,12 +646,12 @@ fn check_sandbox_path_entry(field: &str, entry: &str) -> anyhow::Result<()> {
         || entry.starts_with("$CODEBASE/")
         || (field == "sandbox.readable" && entry == "*");
     if ok {
-        Ok(())
+        None
     } else {
-        Err(invalid(format!(
+        Some(format!(
             "{field} entry {entry:?} is relative and would never match an absolute path; \
              use an absolute path, \"~/...\" or \"$CODEBASE/...\" instead"
-        )))
+        ))
     }
 }
 
@@ -662,8 +674,18 @@ fn append_list_field(field: &str, pattern: &str, path: &Path) -> anyhow::Result<
         let stripped = strip_jsonc_comments(&raw);
         match serde_json::from_str::<serde_json::Value>(&stripped) {
             Ok(serde_json::Value::Object(m)) => m,
-            Ok(_) => return Err(invalid("gait.jsonc root is not a JSON object")),
-            Err(e) => return Err(invalid(format!("gait.jsonc parse error: {e}"))),
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "gait.jsonc at {}: root is not a JSON object",
+                    path.display()
+                )))
+            }
+            Err(e) => {
+                return Err(invalid(format!(
+                    "gait.jsonc parse error in {}: {e}",
+                    path.display()
+                )))
+            }
         }
     } else {
         serde_json::Map::new()
@@ -672,7 +694,12 @@ fn append_list_field(field: &str, pattern: &str, path: &Path) -> anyhow::Result<
         .entry(field)
         .or_insert_with(|| serde_json::Value::Array(vec![]))
         .as_array_mut()
-        .ok_or_else(|| invalid(format!("{field} field is not an array")))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "gait.jsonc at {}: {field} field is not an array",
+                path.display()
+            ))
+        })?;
     if !list.iter().any(|v| v.as_str() == Some(pattern)) {
         list.push(serde_json::Value::String(pattern.to_string()));
     }
@@ -690,9 +717,13 @@ pub fn append_allow_pattern(gait_dir: &Path, pattern: &str) -> anyhow::Result<()
 /// with pre-existing behavior of `append_list_field`).
 fn append_sandbox_field(field: &str, value: &str, path: &Path) -> anyhow::Result<()> {
     if field == "readable" {
-        check_sandbox_path_entry("sandbox.readable", value)?;
+        if let Some(problem) = sandbox_path_entry_problem("sandbox.readable", value) {
+            return Err(invalid(problem));
+        }
     } else if field == "writable" {
-        check_sandbox_path_entry("sandbox.writable", value)?;
+        if let Some(problem) = sandbox_path_entry_problem("sandbox.writable", value) {
+            return Err(invalid(problem));
+        }
     }
 
     let mut obj: serde_json::Map<String, serde_json::Value> = if path.exists() {
@@ -700,8 +731,18 @@ fn append_sandbox_field(field: &str, value: &str, path: &Path) -> anyhow::Result
         let stripped = strip_jsonc_comments(&raw);
         match serde_json::from_str::<serde_json::Value>(&stripped) {
             Ok(serde_json::Value::Object(m)) => m,
-            Ok(_) => return Err(invalid("gait.jsonc root is not a JSON object")),
-            Err(e) => return Err(invalid(format!("gait.jsonc parse error: {e}"))),
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "gait.jsonc at {}: root is not a JSON object",
+                    path.display()
+                )))
+            }
+            Err(e) => {
+                return Err(invalid(format!(
+                    "gait.jsonc parse error in {}: {e}",
+                    path.display()
+                )))
+            }
         }
     } else {
         serde_json::Map::new()
@@ -712,13 +753,23 @@ fn append_sandbox_field(field: &str, value: &str, path: &Path) -> anyhow::Result
         .entry("sandbox")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
         .as_object_mut()
-        .ok_or_else(|| invalid("gait.jsonc 'sandbox' is not an object"))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "gait.jsonc at {}: 'sandbox' is not an object",
+                path.display()
+            ))
+        })?;
 
     let list = sandbox
         .entry(field)
         .or_insert_with(|| serde_json::Value::Array(vec![]))
         .as_array_mut()
-        .ok_or_else(|| invalid(format!("sandbox.{field} is not an array")))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "gait.jsonc at {}: sandbox.{field} is not an array",
+                path.display()
+            ))
+        })?;
 
     if !list.iter().any(|v| v.as_str() == Some(value)) {
         list.push(serde_json::Value::String(value.to_string()));
@@ -749,8 +800,18 @@ pub fn append_sandbox_network_host(gait_dir: &Path, host: &str) -> anyhow::Resul
         let stripped = strip_jsonc_comments(&raw);
         match serde_json::from_str::<serde_json::Value>(&stripped) {
             Ok(serde_json::Value::Object(m)) => m,
-            Ok(_) => return Err(invalid("gait.jsonc root is not a JSON object")),
-            Err(e) => return Err(invalid(format!("gait.jsonc parse error: {e}"))),
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "gait.jsonc at {}: root is not a JSON object",
+                    path.display()
+                )))
+            }
+            Err(e) => {
+                return Err(invalid(format!(
+                    "gait.jsonc parse error in {}: {e}",
+                    path.display()
+                )))
+            }
         }
     } else {
         serde_json::Map::new()
@@ -760,7 +821,12 @@ pub fn append_sandbox_network_host(gait_dir: &Path, host: &str) -> anyhow::Resul
         .entry("sandbox")
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
         .as_object_mut()
-        .ok_or_else(|| invalid("gait.jsonc 'sandbox' is not an object"))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "gait.jsonc at {}: 'sandbox' is not an object",
+                path.display()
+            ))
+        })?;
 
     // If network is "*" (All), nothing to do — already maximally permissive.
     if sandbox.get("network").and_then(|v| v.as_str()) == Some("*") {
@@ -882,6 +948,53 @@ mod strict_load_io_tests {
             let config = load_config_with(dir.path(), policy).unwrap();
             assert_eq!(config.inference, GaitConfig::default().inference);
             assert_eq!(config.deny, GaitConfig::default().deny);
+        }
+    }
+
+    #[test]
+    fn strict_load_names_the_file_for_a_relative_sandbox_entry() {
+        for field in ["readable", "writable"] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("gait.jsonc");
+            std::fs::write(&path, format!(r#"{{"sandbox":{{"{field}":["src/"]}}}}"#)).unwrap();
+            let err = load_config_with(dir.path(), ConfigLoadPolicy::Strict)
+                .expect_err("Strict must refuse a relative sandbox entry");
+            assert_eq!(coded_error::facts_anyhow(&err).code, "gait.config.invalid");
+            let message = format!("{err}");
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+            assert!(message.contains(&format!("sandbox.{field}")), "{message}");
+            assert!(message.contains("\"src/\""), "{message}");
+        }
+    }
+
+    #[test]
+    fn append_errors_name_the_file() {
+        type Append = fn(&std::path::Path) -> anyhow::Result<()>;
+        let cases: Vec<(&str, Append)> = vec![
+            ("{", |d| append_allow_pattern(d, "x")),
+            ("{", |d| append_sandbox_writable(d, "/abs")),
+            ("{", |d| append_sandbox_network_host(d, "example.com")),
+            ("[]", |d| append_allow_pattern(d, "x")),
+            ("[]", |d| append_sandbox_writable(d, "/abs")),
+            ("[]", |d| append_sandbox_network_host(d, "example.com")),
+            (r#"{"allow":1}"#, |d| append_allow_pattern(d, "x")),
+            (r#"{"sandbox":1}"#, |d| append_sandbox_writable(d, "/abs")),
+            (r#"{"sandbox":1}"#, |d| {
+                append_sandbox_network_host(d, "example.com")
+            }),
+            (r#"{"sandbox":{"writable":1}}"#, |d| {
+                append_sandbox_writable(d, "/abs")
+            }),
+        ];
+        for (text, append) in cases {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("gait.jsonc");
+            std::fs::write(&path, text).unwrap();
+            let err = append(dir.path()).expect_err("append must refuse a malformed gait.jsonc");
+            assert_eq!(coded_error::facts_anyhow(&err).code, "gait.config.invalid");
+            let message = format!("{err}");
+            assert!(message.contains(path.to_str().unwrap()), "{message}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
     }
 }
