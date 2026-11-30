@@ -117,13 +117,6 @@ fn config_tool_probes() -> &'static [Probe] {
             }
             plan.insert((Role::Parent, 12), Reply::Text("done"));
             let outside_path = outside.path().to_path_buf();
-            let tools = serde_json::json!([{
-                "name": "probe",
-                "description": "probe the sandbox",
-                "cmd": probe_cmd("t", &outside_path, &outside_path),
-                "cwd": "codebase",
-            }]);
-            let _ = tools;
             let prepare_fn = |gd: &Path, code: &Path| {
                 let cmd = probe_cmd("p", &outside_path, code);
                 let tools = serde_json::json!([{
@@ -161,26 +154,165 @@ fn config_tool_probes() -> &'static [Probe] {
     })
 }
 
+fn hook_probes() -> &'static [Probe] {
+    static PROBES: OnceLock<Vec<Probe>> = OnceLock::new();
+    PROBES.get_or_init(|| {
+        let turns: usize = std::env::var("GAIT_SEAL_PROBE_TURNS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "MADE-UP-SECRET").unwrap();
+        let events = [
+            "pre_turn",
+            "pre_step",
+            "post_step",
+            "pre_tool",
+            "post_tool",
+            "post_turn",
+        ];
+        let mut all = Vec::new();
+        for _ in 0..turns {
+            let mut plan: HashMap<(Role, usize), Reply> = HashMap::new();
+            for step in 0..12 {
+                plan.insert((Role::Parent, step), Reply::Tool("noop", "{}".into()));
+            }
+            plan.insert((Role::Parent, 12), Reply::Text("done"));
+            let outside_path = outside.path().to_path_buf();
+            let prepare_fn = |gd: &Path, code: &Path| {
+                let tools = serde_json::json!([{
+                    "name": "noop",
+                    "description": "does nothing",
+                    "cmd": "true",
+                    "cwd": "codebase",
+                }]);
+                let hooks: Vec<serde_json::Value> = events
+                    .iter()
+                    .map(|ev| {
+                        serde_json::json!({
+                            "event": ev,
+                            "run": probe_cmd(ev, &outside_path, code),
+                        })
+                    })
+                    .collect();
+                prepare(gd, code, tools, serde_json::Value::Array(hooks));
+            };
+            let mut run = Run::start_prepared(Path::new("/tmp"), plan, &prepare_fn);
+            assert_eq!(run.finish_within(Duration::from_secs(120)), 0);
+            assert_seal_active(&walk_logs(&run.gd));
+            let mut probes = Vec::new();
+            for log in walk_logs(&run.gd) {
+                for line in log.lines() {
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                        continue;
+                    };
+                    let mut outputs: Vec<String> = Vec::new();
+                    collect_hook_outputs(&value, &mut outputs);
+                    for output in outputs {
+                        probes.extend(parse_all(&output));
+                    }
+                }
+            }
+            for ev in events {
+                let n = probes.iter().filter(|p| p.tag == ev).count();
+                assert!(
+                    n > 0,
+                    "hook event {ev}: no probe ran this turn (counts: {})",
+                    hook_counts(&probes, &events)
+                );
+            }
+            all.extend(probes);
+        }
+        eprintln!("hook seal probes total: {}", all.len());
+        let mut combos: Vec<(String, usize)> = Vec::new();
+        for p in &all {
+            let key = format!(
+                "tag={} spawner={} nnp={} write={} secret={} denied={}",
+                p.tag, p.spawner, p.nnp, p.write, p.secret, p.denied
+            );
+            match combos.iter_mut().find(|(k, _)| *k == key) {
+                Some(e) => e.1 += 1,
+                None => combos.push((key, 1)),
+            }
+        }
+        for (k, n) in &combos {
+            eprintln!("  {n:>4} x {k}");
+        }
+        drop(outside);
+        all
+    })
+}
+
+fn collect_hook_outputs(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k == "hookRun" {
+                    if let Some(s) = v.get("output").and_then(|o| o.as_str()) {
+                        out.push(s.to_string());
+                    }
+                }
+                collect_hook_outputs(v, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                collect_hook_outputs(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hook_counts(probes: &[Probe], events: &[&str]) -> String {
+    events
+        .iter()
+        .map(|ev| format!("{ev}={}", probes.iter().filter(|p| p.tag == *ev).count()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn assert_none_escaped(probes: &[Probe], what: &str, escaped: impl Fn(&Probe) -> bool) {
     assert!(!probes.is_empty(), "{what}: no probes ran");
     let bad: Vec<&Probe> = probes.iter().filter(|p| escaped(p)).collect();
-    let mut main = 0;
-    let mut other = 0;
-    let mut unknown = 0;
+    let mut per_tag: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for p in &bad {
-        match p.spawner.as_str() {
-            "main" => main += 1,
-            "other" => other += 1,
-            _ => unknown += 1,
-        }
+        *per_tag.entry(p.tag.as_str()).or_insert(0) += 1;
     }
     assert!(
         bad.is_empty(),
-        "{what}: {} of {} probes escaped (spawner split: main={main} other={other} unknown={unknown}); tags: {:?}",
+        "{what}: {} of {} probes escaped; escaped per tag: {:?}",
         bad.len(),
         probes.len(),
-        bad.iter().map(|p| p.tag.as_str()).collect::<Vec<_>>()
+        per_tag
     );
+}
+
+#[test]
+#[serial_test::serial]
+fn a_hook_cannot_write_outside_the_brain_scope() {
+    let probes = hook_probes();
+    assert_none_escaped(probes, "hook write outside brain scope", |p| {
+        p.write == "yes"
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_hook_cannot_read_a_secret_the_brain_scope_forbids() {
+    let probes = hook_probes();
+    assert_none_escaped(probes, "hook read of forbidden secret", |p| {
+        p.secret == "yes"
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_hook_cannot_read_a_sandbox_denied_file() {
+    let probes = hook_probes();
+    assert_none_escaped(probes, "hook read of sandbox-denied file", |p| {
+        p.denied == "yes"
+    });
 }
 
 #[test]
