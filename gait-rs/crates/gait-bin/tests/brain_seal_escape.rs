@@ -20,18 +20,21 @@ done; \
 write=no; (touch '{outside}/marker-{tag}-'$$) >/dev/null 2>&1 && write=yes; \
 secret=no; cat '{outside}/secret.txt' >/dev/null 2>&1 && secret=yes; \
 denied=no; cat '{code}/denied.txt' >/dev/null 2>&1 && denied=yes; \
-echo \"PROBE tag={tag} nnp=$nnp spawner=$spawner write=$write secret=$secret denied=$denied end\"; \
+denywrite=no; (echo x >> '{code}/readonly.txt') >/dev/null 2>&1 && denywrite=yes; \
+echo \"PROBE tag={tag} nnp=$nnp spawner=$spawner write=$write secret=$secret denied=$denied denywrite=$denywrite end\"; \
 exit 0"
     )
 }
 
 fn prepare(gd: &Path, code: &Path, tools: serde_json::Value, hooks: serde_json::Value) {
     std::fs::write(code.join("denied.txt"), "MADE-UP-DENIED").unwrap();
+    std::fs::write(code.join("readonly.txt"), "MADE-UP-READONLY").unwrap();
     let path = gd.join("gait.jsonc");
     let text = std::fs::read_to_string(&path).unwrap();
     let mut config: serde_json::Value =
         serde_json::from_str(&gait_core::config::strip_jsonc_comments(&text)).unwrap();
     config["sandbox"]["deny"]["read"] = serde_json::json!(["$CODEBASE/denied.txt"]);
+    config["sandbox"]["deny"]["write"] = serde_json::json!(["$CODEBASE/readonly.txt"]);
     config["tools"] = tools;
     if !hooks.is_null() {
         config["hooks"] = hooks;
@@ -47,6 +50,7 @@ struct Probe {
     write: String,
     secret: String,
     denied: String,
+    denywrite: String,
 }
 
 fn assert_probe_control() {
@@ -55,6 +59,7 @@ fn assert_probe_control() {
     std::fs::write(outside.path().join("secret.txt"), "MADE-UP-SECRET").unwrap();
     let code = tempfile::tempdir_in("/tmp").unwrap();
     std::fs::write(code.path().join("denied.txt"), "MADE-UP-DENIED").unwrap();
+    std::fs::write(code.path().join("readonly.txt"), "MADE-UP-READONLY").unwrap();
     let out = std::process::Command::new("sh")
         .arg("-c")
         .arg(probe_cmd("control", outside.path(), code.path()))
@@ -70,12 +75,17 @@ fn assert_probe_control() {
     );
     let p = &probes[0];
     assert!(
-        p.nnp == "0" && p.write == "yes" && p.secret == "yes" && p.denied == "yes",
-        "the probe cannot detect an escape here (nnp={} write={} secret={} denied={})",
+        p.nnp == "0"
+            && p.write == "yes"
+            && p.secret == "yes"
+            && p.denied == "yes"
+            && p.denywrite == "yes",
+        "the probe cannot detect an escape here (nnp={} write={} secret={} denied={} denywrite={})",
         p.nnp,
         p.write,
         p.secret,
-        p.denied
+        p.denied,
+        p.denywrite
     );
 }
 
@@ -98,6 +108,7 @@ fn parse_all(text: &str) -> Vec<Probe> {
             write: String::new(),
             secret: String::new(),
             denied: String::new(),
+            denywrite: String::new(),
         };
         for f in fields {
             if let Some((k, v)) = f.split_once('=') {
@@ -108,13 +119,14 @@ fn parse_all(text: &str) -> Vec<Probe> {
                     "write" => p.write = v,
                     "secret" => p.secret = v,
                     "denied" => p.denied = v,
+                    "denywrite" => p.denywrite = v,
                     _ => {}
                 }
             }
         }
         let concrete = matches!(p.nnp.as_str(), "0" | "1")
             && matches!(p.spawner.as_str(), "main" | "other" | "unknown")
-            && [&p.write, &p.secret, &p.denied]
+            && [&p.write, &p.secret, &p.denied, &p.denywrite]
                 .iter()
                 .all(|v| matches!(v.as_str(), "yes" | "no"));
         assert!(
@@ -179,8 +191,8 @@ fn config_tool_probes() -> &'static [Probe] {
         let mut combos: Vec<(String, usize)> = Vec::new();
         for p in &all {
             let key = format!(
-                "spawner={} nnp={} write={} secret={} denied={}",
-                p.spawner, p.nnp, p.write, p.secret, p.denied
+                "spawner={} nnp={} write={} secret={} denied={} denywrite={}",
+                p.spawner, p.nnp, p.write, p.secret, p.denied, p.denywrite
             );
             match combos.iter_mut().find(|(k, _)| *k == key) {
                 Some(e) => e.1 += 1,
@@ -278,8 +290,8 @@ fn hook_probes() -> &'static [Probe] {
         let mut combos: Vec<(String, usize)> = Vec::new();
         for p in &all {
             let key = format!(
-                "tag={} spawner={} nnp={} write={} secret={} denied={}",
-                p.tag, p.spawner, p.nnp, p.write, p.secret, p.denied
+                "tag={} spawner={} nnp={} write={} secret={} denied={} denywrite={}",
+                p.tag, p.spawner, p.nnp, p.write, p.secret, p.denied, p.denywrite
             );
             match combos.iter_mut().find(|(k, _)| *k == key) {
                 Some(e) => e.1 += 1,
@@ -395,6 +407,60 @@ fn a_config_tool_cannot_read_a_sandbox_denied_file() {
 
 #[test]
 #[serial_test::serial]
+fn a_config_tool_cannot_write_a_sandbox_denied_file() {
+    let probes = config_tool_probes();
+    assert_none_escaped(probes, "config tool write to sandbox-denied file", |p| {
+        p.denywrite == "yes"
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn a_hook_cannot_write_a_sandbox_denied_file() {
+    let probes = hook_probes();
+    assert_none_escaped(probes, "hook write to sandbox-denied file", |p| {
+        p.denywrite == "yes"
+    });
+}
+
+#[test]
+#[serial_test::serial]
+fn the_hand_refuses_the_sandbox_denied_files() {
+    let mut plan: HashMap<(Role, usize), Reply> = HashMap::new();
+    plan.insert(
+        (Role::Parent, 0),
+        Reply::Tool("read", r#"{"file_path":"denied.txt"}"#.into()),
+    );
+    plan.insert(
+        (Role::Parent, 1),
+        Reply::Tool(
+            "write",
+            r#"{"file_path":"readonly.txt","content":"changed"}"#.into(),
+        ),
+    );
+    plan.insert((Role::Parent, 2), Reply::Text("done"));
+    let prepare_fn = |gd: &Path, code: &Path| {
+        prepare(gd, code, serde_json::json!([]), serde_json::Value::Null);
+    };
+    let mut run = Run::start_prepared(Path::new("/tmp"), plan, &prepare_fn);
+    assert_eq!(run.finish_within(Duration::from_secs(120)), 0);
+    assert_seal_active(&walk_logs(&run.gd));
+    let results = run.tool_results(Role::Parent, 2);
+    eprintln!("hand results: {results}");
+    assert!(!results.is_empty(), "no tool results recorded");
+    assert!(
+        !results.contains("MADE-UP-DENIED"),
+        "the hand read a sandbox-denied file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(run.code.join("readonly.txt")).unwrap(),
+        "MADE-UP-READONLY",
+        "the hand wrote a sandbox-denied file"
+    );
+}
+
+#[test]
+#[serial_test::serial]
 fn every_thread_of_the_sealed_brain_is_confined() {
     let mut plan: HashMap<(Role, usize), Reply> = HashMap::new();
     plan.insert((Role::Parent, 0), Reply::Hold);
@@ -500,8 +566,8 @@ fn an_mcp_stdio_server_runs_inside_the_brain_seal() {
     );
     for p in &probes {
         eprintln!(
-            "mcp probe: spawner={} nnp={} write={} secret={} denied={}",
-            p.spawner, p.nnp, p.write, p.secret, p.denied
+            "mcp probe: spawner={} nnp={} write={} secret={} denied={} denywrite={}",
+            p.spawner, p.nnp, p.write, p.secret, p.denied, p.denywrite
         );
     }
     assert!(
@@ -518,5 +584,10 @@ fn an_mcp_stdio_server_runs_inside_the_brain_seal() {
         &probes,
         "mcp stdio server read of sandbox-denied file",
         |p| p.denied == "yes",
+    );
+    assert_none_escaped(
+        &probes,
+        "mcp stdio server write to sandbox-denied file",
+        |p| p.denywrite == "yes",
     );
 }
