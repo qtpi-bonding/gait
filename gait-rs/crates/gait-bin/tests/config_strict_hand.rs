@@ -340,3 +340,20 @@ fn a_relative_writable_entry_refuses_the_call_and_names_the_file() {
     assert!(encoded.contains("sandbox.writable"));
     assert!(!f.marker().exists());
 }
+
+#[test]
+fn the_hand_hands_its_loaded_shell_timeout_to_the_shell() {
+    let f = Fixture::new();
+    f.config(r#"{"shell_timeout_secs":1}"#);
+    let outcome = f.call(
+        "shell",
+        serde_json::json!({"cmd":"sleep 20","reason":"timeout handover","cwd":"."}),
+        true,
+    );
+    match &outcome {
+        hand_response::Outcome::Feedback(_) => {}
+        other => panic!("expected Feedback, got {other:?}"),
+    }
+    let text = format!("{outcome:?}");
+    assert!(text.contains("NumberValue(124.0)"), "{text}");
+}

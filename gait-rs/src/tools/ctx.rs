@@ -53,6 +53,12 @@ pub struct ToolCtx {
     /// (`spawn_agent`). `None` when no identity directory was supplied; tools that
     /// need it fail hard rather than writing unsigned events.
     pub identity: Option<Arc<gait_identity::IdentityContext>>,
+    /// Wall-clock timeout (seconds) for a foreground `shell` command. Taken from
+    /// the config the caller loaded (the hand's one strict load), not re-read.
+    pub shell_timeout_secs: u64,
+    /// Wall-clock timeout (seconds) for a single ripgrep invocation backed by
+    /// grep/ls. Taken from the config the caller loaded, not re-read.
+    pub tool_timeout_secs: u64,
 }
 
 // Manual Debug so the trait-object `fs` field (which doesn't impl Debug) is
@@ -67,12 +73,15 @@ impl fmt::Debug for ToolCtx {
             .field("scope", &self.scope)
             .field("output_capture", &self.output_capture)
             .field("fs", &"<dyn FsBackend>")
+            .field("shell_timeout_secs", &self.shell_timeout_secs)
+            .field("tool_timeout_secs", &self.tool_timeout_secs)
             .finish()
     }
 }
 
 impl ToolCtx {
     pub fn new(codebase_path: PathBuf, gait_dir: PathBuf, session_id: String) -> Self {
+        let defaults = crate::config::GaitConfig::default();
         Self {
             codebase_path,
             gait_dir,
@@ -82,7 +91,17 @@ impl ToolCtx {
             output_capture: OutputCaptureTarget::Returned,
             fs: Arc::new(LocalFs),
             identity: None,
+            shell_timeout_secs: defaults.shell_timeout_secs,
+            tool_timeout_secs: defaults.tool_timeout_secs,
         }
+    }
+
+    /// Takes the timeouts from a config the caller has already loaded (the hand's
+    /// one strict load), so tools do not read `gait.jsonc` again.
+    pub fn with_timeouts(mut self, config: &crate::config::GaitConfig) -> Self {
+        self.shell_timeout_secs = config.shell_timeout_secs;
+        self.tool_timeout_secs = config.tool_timeout_secs;
+        self
     }
 
     pub fn with_identity(mut self, identity: Option<Arc<gait_identity::IdentityContext>>) -> Self {

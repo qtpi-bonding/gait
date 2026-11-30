@@ -10,6 +10,21 @@ fn make_tool(dir: &TempDir) -> ShellTool {
     ))
 }
 
+/// Builds the tool with the timeouts from the config the hand would load (strict).
+fn make_tool_with_config(dir: &TempDir) -> ShellTool {
+    let config =
+        crate::config::load_config_with(dir.path(), crate::config::ConfigLoadPolicy::Strict)
+            .unwrap();
+    ShellTool::new(
+        ToolCtx::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            "test".into(),
+        )
+        .with_timeouts(&config),
+    )
+}
+
 fn full_output_path(result: &serde_json::Value) -> std::path::PathBuf {
     let output = result
         .get("output")
@@ -1115,7 +1130,7 @@ async fn verified_goal_timeout_returns_exit_code_124() {
         r#"{"shell_timeout_secs": 1}"#,
     )
     .unwrap();
-    let tool = make_tool(&dir);
+    let tool = make_tool_with_config(&dir);
     let result = tool
         .run_configured("sleep 2", &crate::Recorder::detached())
         .await
@@ -1170,7 +1185,7 @@ async fn times_out_and_nudges_to_detached() {
         r#"{"shell_timeout_secs": 1}"#,
     )
     .unwrap();
-    let tool = make_tool(&dir);
+    let tool = make_tool_with_config(&dir);
 
     let start = std::time::Instant::now();
     let (result, failure_error) = match tool
@@ -1211,7 +1226,7 @@ async fn fast_command_unaffected_by_timeout() {
         r#"{"shell_timeout_secs": 10}"#,
     )
     .unwrap();
-    let tool = make_tool(&dir);
+    let tool = make_tool_with_config(&dir);
     let result = tool
         .execute(
             serde_json::json!({ "cmd": "echo hi", "reason": "test" }),

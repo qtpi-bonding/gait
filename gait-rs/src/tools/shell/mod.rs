@@ -260,7 +260,7 @@ impl Tool for ShellTool {
             output_dir.join(format!("shell-{run_id}.txt"))
         };
 
-        let timeout_secs = crate::config::load_config(&self.ctx.gait_dir).shell_timeout_secs;
+        let timeout_secs = self.ctx.shell_timeout_secs;
 
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", &params.cmd])
@@ -462,7 +462,7 @@ impl ShellTool {
             output_dir.join(format!("shell-{run_id}.txt"))
         };
 
-        let timeout_secs = crate::config::load_config(&self.ctx.gait_dir).shell_timeout_secs;
+        let timeout_secs = self.ctx.shell_timeout_secs;
 
         let mut cmd = tokio::process::Command::new("sh");
         cmd.args(["-c", command])

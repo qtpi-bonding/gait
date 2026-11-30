@@ -260,7 +260,7 @@ impl Tool for GrepTool {
             None => self.ctx.codebase_path.clone(),
         };
 
-        let timeout_secs = crate::config::load_config(&self.ctx.gait_dir).tool_timeout_secs;
+        let timeout_secs = self.ctx.tool_timeout_secs;
         let output_path = match self.ctx.output_capture.spool_path() {
             Some(path) => path.to_path_buf(),
             None => crate::tools::prepare_tool_output_path(

@@ -249,7 +249,7 @@ impl Tool for LsTool {
             )));
         }
 
-        let timeout_secs = crate::config::load_config(&self.ctx.gait_dir).tool_timeout_secs;
+        let timeout_secs = self.ctx.tool_timeout_secs;
         let files = match collect_files_rg(&search_dir, &extra_ignore, timeout_secs)
             .await
             .map_err(crate::tools::ToolError::Internal)?
