@@ -682,10 +682,15 @@ pub(super) async fn dispatch_verifier(
                     output: output_str,
                 }))
             } else {
-                // Unexpected tool output shape
+                // A failed tool call comes back as a plain string that says what
+                // failed, so keep that text as the output instead of hiding it.
+                let output = match outcome.value.as_str() {
+                    Some(text) => text.to_string(),
+                    None => "verifier: unexpected tool output shape".into(),
+                };
                 Ok(VerifierDispatchOutcome::Executed(ShellExecution {
                     exit_code: None,
-                    output: "verifier: unexpected tool output shape".into(),
+                    output,
                 }))
             }
         }
@@ -1983,6 +1988,86 @@ mod synapse_routing_tests {
         match outcome {
             VerifierDispatchOutcome::Executed(execution) => {
                 assert_eq!(execution.exit_code, Some(0));
+            }
+            other => panic!("expected Executed, got {:?}", other),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verified_goal_keeps_the_text_of_a_failed_hand_call() {
+        use crate::turn::nerve;
+        use gait_proto::gait::sandbox::v1::{signal, Feedback};
+
+        let dir = tempdir().unwrap();
+        let id = "svg-hand-error";
+        std::fs::create_dir_all(
+            crate::session::live::log_path(dir.path(), id)
+                .parent()
+                .unwrap(),
+        )
+        .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let rec = crate::proto::Recorder::for_session(dir.path(), id, tx);
+
+        let shell_tool = crate::tools::ShellTool::new(crate::tools::ToolCtx::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            id.to_string(),
+        ));
+
+        let (brain_read, spine_write_half) = tokio::io::duplex(64 * 1024);
+        let (spine_read_half, brain_write) = tokio::io::duplex(64 * 1024);
+        let (writer, _handle) = nerve::start_nerve(brain_read, brain_write);
+        let text =
+            "hand error: error[gait.config.invalid]: gait.jsonc parse error in /x/gait.jsonc: boom";
+        let task = tokio::spawn(async move {
+            let mut r = spine_read_half;
+            let mut w = spine_write_half;
+            while let Ok(signal) = nerve::read_signal(&mut r).await {
+                let Some(signal::Body::Impulse(_)) = signal.body else {
+                    continue;
+                };
+                let response = gait_proto::gait::sandbox::v1::Signal {
+                    corr_id: signal.corr_id,
+                    body: Some(signal::Body::Feedback(Feedback {
+                        result: Some(pbjson_types::Value {
+                            kind: Some(pbjson_types::value::Kind::StringValue(text.into())),
+                        }),
+                        events: vec![],
+                        denied: None,
+                        process: None,
+                        final_content: None,
+                        whitelist_match_items: vec![],
+                        sandbox_denied: None,
+                        is_error: None,
+                    })),
+                };
+                if nerve::write_signal(&mut w, &response).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let outcome = dispatch_verifier(
+            "printf ready",
+            &shell_tool as &dyn Tool,
+            &rec,
+            Some(&writer),
+            &[],
+            &[],
+            true,
+            &super::super::execute::DisabledClassifier,
+            None,
+            &mut 0u32,
+        )
+        .await
+        .unwrap();
+        task.abort();
+
+        match outcome {
+            VerifierDispatchOutcome::Executed(execution) => {
+                assert_eq!(execution.exit_code, None);
+                assert_eq!(execution.output, text);
             }
             other => panic!("expected Executed, got {:?}", other),
         }
