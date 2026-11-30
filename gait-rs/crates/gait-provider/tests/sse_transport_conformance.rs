@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 const SECRET: &str = "transport-conformance-secret";
 
 #[derive(Clone)]
-enum Script {
+pub(crate) enum Script {
     Status {
         status: u16,
         body: String,
@@ -40,14 +40,14 @@ enum Script {
     },
 }
 
-struct ScriptedServer {
-    base_url: String,
+pub(crate) struct ScriptedServer {
+    pub(crate) base_url: String,
     request_count: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl ScriptedServer {
-    async fn start(scripts: Vec<Script>) -> Self {
+    pub(crate) async fn start(scripts: Vec<Script>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let request_count = Arc::new(AtomicUsize::new(0));
@@ -77,7 +77,7 @@ impl ScriptedServer {
         self.request_count.load(Ordering::SeqCst)
     }
 
-    fn captured_requests(&self) -> Vec<String> {
+    pub(crate) fn captured_requests(&self) -> Vec<String> {
         self.requests.lock().expect("request capture").clone()
     }
 }
@@ -358,7 +358,7 @@ fn plan_credential() -> SubscriptionCredential {
 /// `test_config` with timeouts long enough that a loaded machine cannot turn
 /// an ordinary status or stream into a timeout. Cases that test a timeout keep
 /// the short ones.
-fn patient_config() -> TransportConfig {
+pub(crate) fn patient_config() -> TransportConfig {
     TransportConfig {
         connect_timeout: Duration::from_secs(2),
         ttfb_timeout: Duration::from_secs(2),
