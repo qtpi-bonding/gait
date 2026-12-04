@@ -58,7 +58,9 @@ pub struct ReplState {
     pub(crate) line_buf: String,
     pub(crate) block_buf: String,
     pub(crate) in_fence: bool,
-    pub(crate) pending_tool: Option<String>,
+    /// Tool calls issued but not yet resolved, as `(call_id, display)`. A batch
+    /// emits every ToolCall before any ToolResult, so this must hold several.
+    pub(crate) pending_tools: Vec<(String, String)>,
     pub(crate) interaction_pending: Pending,
     pub(crate) timer: Option<Timer>,
     /// Shared with `ReplRenderer` — the timer tick uses `try_lock` and skips
@@ -87,7 +89,7 @@ impl ReplState {
             line_buf: String::new(),
             block_buf: String::new(),
             in_fence: false,
-            pending_tool: Option::None,
+            pending_tools: Vec::new(),
             interaction_pending: Pending::None,
             timer: Option::None,
             paint_lock: None,
@@ -247,7 +249,9 @@ impl ReplState {
                 block_num: self.block_num,
             });
         }
-        if with_spacing {
+        // One blank row at most: a run of blank lines (or a blank line before
+        // any output) adds nothing but vertical gap between tool-call groups.
+        if with_spacing && !matches!(self.pending.last(), None | Some(ReplItem::Spacing)) {
             self.pending.push(ReplItem::Spacing);
         }
     }
@@ -279,7 +283,7 @@ impl ReplState {
                     .map(|t| format!(" {}", t))
                     .unwrap_or_default();
                 let display = format!("{}{}", tc.name, target);
-                self.pending_tool = Some(display.clone());
+                self.pending_tools.push((tc.call_id.clone(), display.clone()));
                 // Show the tool name in the status line — no separate spinner line.
                 if let Some(t) = &self.timer {
                     t.set_activity(&display);
@@ -292,7 +296,17 @@ impl ReplState {
                     .as_ref()
                     .map(|d| (d.seconds as u64) * 1000 + (d.nanos as u64) / 1_000_000);
                 let ok = tr.process.as_ref().is_none_or(|pr| pr.exit_code == 0);
-                let name = self.pending_tool.take().unwrap_or_else(|| "?".to_string());
+                // Match by call_id so each result gets its own call's name, even
+                // when a batch resolves out of the order the calls were issued.
+                let name = match self
+                    .pending_tools
+                    .iter()
+                    .position(|(id, _)| *id == tr.call_id)
+                    .or_else(|| (!self.pending_tools.is_empty()).then_some(0))
+                {
+                    Some(i) => self.pending_tools.remove(i).1,
+                    None => "?".to_string(),
+                };
                 // Revert status line to "thinking…" while LLM processes the result.
                 if let Some(t) = &self.timer {
                     t.set_activity("thinking…");
@@ -634,14 +648,60 @@ mod tests {
         assert!(matches!(signal, ViewSignal::Continue));
         // Tool indication is via the timer status line, not a pending item.
         assert!(state.pending.is_empty());
-        assert!(state.pending_tool.is_some());
+        assert_eq!(state.pending_tools.len(), 1);
+    }
+
+    #[test]
+    fn batched_tool_results_keep_their_own_names() {
+        use gait_core::proto::events;
+        let mut state = ReplState::new();
+        let step = || gait_core::proto::envelope::EventScope::Step {
+            run: 0,
+            turn: 0,
+            step: 0,
+        };
+        for (id, name) in [("c1", "glob"), ("c2", "glob"), ("c3", "grep")] {
+            let body = events::tool_call(
+                id.into(),
+                name.into(),
+                &serde_json::json!({"pattern": "*.rs"}),
+            );
+            state.apply_event(&gait_core::proto::envelope::mint(body, None, step()));
+        }
+        // Results arrive in an order that is not the call order.
+        for id in ["c3", "c1", "c2"] {
+            let body = events::tool_result(id.into(), "out".into(), None, None);
+            state.apply_event(&gait_core::proto::envelope::mint(body, None, step()));
+        }
+        let names: Vec<&str> = state
+            .pending
+            .iter()
+            .filter_map(|p| match p {
+                ReplItem::ToolResult { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["grep *.rs", "glob *.rs", "glob *.rs"]);
+        assert!(state.pending_tools.is_empty());
+    }
+
+    #[test]
+    fn consecutive_blank_lines_produce_one_spacing() {
+        let mut state = ReplState::new();
+        state.push_text("hello\n\n\n\n");
+        let spacing = state
+            .pending
+            .iter()
+            .filter(|p| matches!(p, ReplItem::Spacing))
+            .count();
+        assert_eq!(spacing, 1);
     }
 
     #[test]
     fn apply_event_tool_result_pushes_pending_item() {
         use gait_core::proto::events;
         let mut state = ReplState::new();
-        state.pending_tool = Some("read".into());
+        state.pending_tools.push(("call-1".into(), "read".into()));
         let duration = pbjson_types::Duration {
             seconds: 1,
             nanos: 500_000_000,
@@ -668,8 +728,8 @@ mod tests {
             .iter()
             .any(|p| matches!(p, ReplItem::ToolResult { .. })));
         assert!(
-            state.pending_tool.is_none(),
-            "pending_tool should be consumed"
+            state.pending_tools.is_empty(),
+            "pending_tools should be consumed"
         );
     }
 
