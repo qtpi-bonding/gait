@@ -179,9 +179,9 @@ impl ModelCall {
                 gen_ai.response.finish_reasons = tracing::field::Empty,
                 gen_ai.usage.input_tokens = tracing::field::Empty,
                 gen_ai.usage.output_tokens = tracing::field::Empty,
-                gait.usage.cached_tokens = tracing::field::Empty,
+                gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
                 gait.usage.reasoning_tokens = tracing::field::Empty,
-                gait.usage.cache_write_tokens = tracing::field::Empty,
+                gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
                 gait.time_to_first_token_ms = tracing::field::Empty,
                 gait.duration_ms = tracing::field::Empty,
                 gait.output_tokens_per_second = tracing::field::Empty,
@@ -260,11 +260,11 @@ impl ModelCall {
             self.span
                 .record("gen_ai.usage.output_tokens", u64::from(usage.output));
             self.span
-                .record("gait.usage.cached_tokens", u64::from(usage.cached));
+                .record("gen_ai.usage.cache_read.input_tokens", u64::from(usage.cached));
             self.span
                 .record("gait.usage.reasoning_tokens", u64::from(usage.reasoning));
             self.span.record(
-                "gait.usage.cache_write_tokens",
+                "gen_ai.usage.cache_creation.input_tokens",
                 u64::from(usage.cache_write),
             );
         }

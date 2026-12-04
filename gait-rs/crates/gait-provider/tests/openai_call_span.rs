@@ -171,9 +171,9 @@ async fn a_call_emits_one_gen_ai_span_with_usage_timing_and_who_it_is_for() {
     // gen_ai input tokens include the cached ones; output includes reasoning.
     assert_eq!(a("gen_ai.usage.input_tokens").as_deref(), Some("100"));
     assert_eq!(a("gen_ai.usage.output_tokens").as_deref(), Some("20"));
-    assert_eq!(a("gait.usage.cached_tokens").as_deref(), Some("40"));
+    assert_eq!(a("gen_ai.usage.cache_read.input_tokens").as_deref(), Some("40"));
     assert_eq!(a("gait.usage.reasoning_tokens").as_deref(), Some("7"));
-    assert_eq!(a("gait.usage.cache_write_tokens").as_deref(), Some("0"));
+    assert_eq!(a("gen_ai.usage.cache_creation.input_tokens").as_deref(), Some("0"));
     assert_eq!(a("gen_ai.response.finish_reasons").as_deref(), Some("stop"));
     let ttft: f64 = a("gait.time_to_first_token_ms")
         .expect("ttft")
@@ -280,7 +280,7 @@ async fn a_real_omlx_tail_records_usage_and_server_timings() {
     let a = |k: &str| span_attr(s, k);
     assert_eq!(a("gen_ai.usage.input_tokens").as_deref(), Some("18"));
     assert_eq!(a("gen_ai.usage.output_tokens").as_deref(), Some("7"));
-    assert_eq!(a("gait.usage.cached_tokens").as_deref(), Some("16"));
+    assert_eq!(a("gen_ai.usage.cache_read.input_tokens").as_deref(), Some("16"));
     assert_eq!(a("gait.usage.reasoning_tokens").as_deref(), Some("1"));
     assert_eq!(
         a("gen_ai.response.model").as_deref(),
