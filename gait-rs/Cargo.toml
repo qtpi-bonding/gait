@@ -5,7 +5,7 @@ members = ["crates/gait-bin", "crates/gait-repl", "crates/gait-cli", "crates/gai
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-repository = "https://github.com/qtpi-bonding/gait"
+repository = "https://github.com/systematic-coder/gait"
 
 # One pin per shared library: a bump edits this table, not every manifest.
 # Members add features and `optional`; `coded-error` has its default features
