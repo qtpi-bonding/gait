@@ -7,8 +7,8 @@ use gait_types::types::{Message, MessageContent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Serves one request, returns the POST body it received.
-async fn capture_one_request(listener: TcpListener) -> String {
+/// Serves one request, returns the request head (lowercased) and the POST body.
+async fn capture_one_request(listener: TcpListener) -> (String, String) {
     let (mut sock, _) = listener.accept().await.unwrap();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -38,10 +38,10 @@ async fn capture_one_request(listener: TcpListener) -> String {
         sse.len()
     );
     let _ = sock.write_all(resp.as_bytes()).await;
-    body
+    (head, body)
 }
 
-async fn request_body(params: LlmParamsConfig) -> serde_json::Value {
+async fn request(params: LlmParamsConfig) -> (String, serde_json::Value) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     std::env::set_var("LMSTUDIO_BASE_URL", format!("http://{addr}/v1"));
@@ -54,11 +54,15 @@ async fn request_body(params: LlmParamsConfig) -> serde_json::Value {
         attribution: Vec::new(),
     }];
     let _ = provider.stream("sys", &msgs, &[], &params, None).await;
-    let body = tokio::time::timeout(std::time::Duration::from_secs(10), server)
+    let (head, body) = tokio::time::timeout(std::time::Duration::from_secs(10), server)
         .await
         .expect("fake server got a request")
         .unwrap();
-    serde_json::from_str(&body).unwrap()
+    (head, serde_json::from_str(&body).unwrap())
+}
+
+async fn request_body(params: LlmParamsConfig) -> serde_json::Value {
+    request(params).await.1
 }
 
 // One test, run in order: the base URL is process-global environment.
@@ -73,7 +77,10 @@ async fn lmstudio_chat_request_carries_openai_params_and_omits_them_when_unset()
         }),
         ..Default::default()
     };
-    let body = request_body(set).await;
+    let (head, body) = request(set).await;
+    // Every provider request names the client (OpenCode Go asks for this).
+    let expected = format!("user-agent: gait/{}", env!("CARGO_PKG_VERSION"));
+    assert!(head.lines().any(|l| l == expected), "head: {head}");
     assert_eq!(body["reasoning_effort"], "low", "body: {body}");
     assert_eq!(body["max_completion_tokens"], 512, "body: {body}");
     assert_eq!(body["temperature"].as_f64().unwrap(), 0.5, "body: {body}");

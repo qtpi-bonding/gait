@@ -34,6 +34,7 @@ This is the actual list shipped in the binary. Adding a new OpenAI-compatible pr
 | `togetherai` | OpenAI | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` | yes |
 | `fireworks` | OpenAI | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` | yes |
 | `perplexity` | OpenAI | `https://api.perplexity.ai` | `PERPLEXITY_API_KEY` | yes |
+| `opencode` | OpenAI | `https://opencode.ai/zen/go/v1` | `OPENCODE_API_KEY` | yes |
 | `ollama` | OpenAI | `http://localhost:11434/v1` | `OLLAMA_API_KEY` | **no** |
 | `lmstudio` | OpenAI | `http://localhost:1234/v1` | `LMSTUDIO_API_KEY` | **no** |
 
@@ -54,6 +55,8 @@ Gait's own credential map and external-source pointers live at
 `$GAIT_HOME/auth.json`, where `GAIT_HOME` defaults to `~/.gait-home`.
 `GAIT_HOME` is global machine state and is independent of the selected
 `GAIT_DIR` workspace.
+
+`opencode` is the OpenCode Go subscription (`opencode/deepseek-v4.1-flash`). Go is meant for coding agents, so gait sends `x-opencode-session` (its session id) on every request, and every provider call carries the user agent `gait/<version>`. Which models a subscription includes, and the account's region setting (DeepSeek needs "Global"), are set in the OpenCode console; a refused model comes back as a provider error.
 
 `ollama` and `lmstudio` are local servers that don't check the `Authorization` header. `gait auth add` is not required for them — set the URL below if you're not on the default port.
 

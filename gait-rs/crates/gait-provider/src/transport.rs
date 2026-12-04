@@ -102,6 +102,8 @@ pub struct ProviderTransport {
 impl ProviderTransport {
     pub fn new(config: TransportConfig) -> Result<Self, ProviderError> {
         let http = reqwest::Client::builder()
+            // Every provider call names gait; OpenCode Go asks for this.
+            .user_agent(concat!("gait/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(config.connect_timeout)
             .build()
             .map_err(ProviderError::from_reqwest)?;
