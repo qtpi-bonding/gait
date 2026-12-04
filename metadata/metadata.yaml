@@ -13,7 +13,7 @@ public:
   - Wasmtime
   links:
   - type: repo
-    url: https://github.com/qtpi-bonding/gait
+    url: https://github.com/systematic-coder/gait
   screenshots:
   - file: thumbnail.png
     alt: Gait REPL listing two turns, undoing to turn 1, and the git diff shrinking from 7 changed lines to 4
